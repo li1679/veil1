@@ -1,5 +1,5 @@
 // Static resources are cached on demand; authenticated HTML and APIs stay network-only.
-const CACHE_NAME = 'veil-static-v4';
+const CACHE_NAME = 'veil-static-v8';
 const BOOT_ASSETS = ['/css/styles.css', '/favicon.svg', '/manifest.json'];
 
 self.addEventListener('install', (event) => {

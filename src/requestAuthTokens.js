@@ -8,11 +8,10 @@ export async function verifyJwtWithCache(jwtSecret, cookieHeader) {
   if (!jwtSecret) return false;
   const token = extractSessionToken(cookieHeader);
   const now = Date.now();
-  for (const [key, value] of jwtCache) {
-    if (value.expiresAt <= now) jwtCache.delete(key);
-  }
+  // Bound eviction on insert; don't walk every live session on a cache hit.
   const cached = jwtCache.get(token);
   if (cached && cached.secret === jwtSecret && cached.expiresAt > now) return cached.payload;
+  if (cached) jwtCache.delete(token);
 
   const payload = await verifyJwt(jwtSecret, cookieHeader);
   if (token && payload) {
@@ -26,12 +25,19 @@ function extractSessionToken(cookieHeader) {
   return (cookieHeader.split(';').find((item) => item.trim().startsWith('iding-session=')) || '').split('=')[1] || '';
 }
 
+export function readRootToken(env) {
+  return env.ROOT_ADMIN_TOKEN || env.ROOT_TOKEN || env.ADMIN_API_TOKEN || env.ADMIN_TOKEN || '';
+}
+
+export function readBearer(request) {
+  const authorization = request.headers.get('Authorization') || '';
+  return /^Bearer\s+(.+)$/i.exec(authorization)?.[1].trim() || '';
+}
+
 export function checkRootAdminOverride(request, rootAdminToken) {
   if (!rootAdminToken) return null;
-  const auth = request.headers.get('Authorization') || '';
-  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
-  const xToken = request.headers.get('X-Admin-Token') || '';
-  return isTokenMatch(rootAdminToken, bearer) || isTokenMatch(rootAdminToken, xToken)
+  const token = readBearer(request) || request.headers.get('X-Admin-Token') || request.headers.get('X-API-Key');
+  return isTokenMatch(rootAdminToken, token)
     ? { role: 'admin', username: '__root__', userId: 0 }
     : null;
 }

@@ -1,39 +1,37 @@
 import { authenticatePublicApiRequest } from './requestPublicApiAuth.js';
-import { checkRootAdminOverride, verifyJwtWithCache } from './requestAuthTokens.js';
+import { checkRootAdminOverride, readRootToken, verifyJwtWithCache } from './requestAuthTokens.js';
 import { verifyActiveUserStatus } from './requestUserStatus.js';
 
 const PUBLIC_PATHS = new Set(['/api/login', '/api/logout', '/api/health', '/receive']);
 
 export async function authMiddleware(context) {
   const { request, env } = context;
-  const url = new URL(request.url);
+  const url = context.url || new URL(request.url);
   if (PUBLIC_PATHS.has(url.pathname)) return null;
 
-  const secret = readAuthSecret(env);
-  const root = checkRootAdminOverride(request, secret.rootAdminToken);
+  const root = checkRootAdminOverride(request, readRootToken(env));
   if (root) {
     context.authPayload = root;
     return null;
   }
 
   if (url.pathname.startsWith('/api/public/')) return authenticatePublicApiRequest(context);
-  return await authenticateSessionRequest(context, secret.jwtSecret);
-}
-
-function readAuthSecret(env) {
-  return {
-    jwtSecret: env.JWT_TOKEN || env.JWT_SECRET || '',
-    rootAdminToken: env.ROOT_ADMIN_TOKEN ||
-      env.ROOT_TOKEN ||
-      env.ADMIN_API_TOKEN ||
-      env.ADMIN_TOKEN ||
-      ''
-  };
+  // A failed script credential must not silently act on a browser session.
+  if (['Authorization', 'X-API-Key', 'X-Admin-Token'].some(name => request.headers.has(name))) {
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+  return authenticateSessionRequest(context, env.JWT_TOKEN || env.JWT_SECRET || '');
 }
 
 async function authenticateSessionRequest(context, jwtSecret) {
   const payload = await verifyJwtWithCache(jwtSecret, context.request.headers.get('Cookie') || '');
-  if (!payload) return new Response('Unauthorized', { status: 401 });
+  if (!payload) {
+    // Use the session probe, not an extra request, to set up optional Turnstile.
+    const siteKey = context.env.TURNSTILE_SECRET_KEY && context.env.TURNSTILE_SITE_KEY;
+    const headers = context.url?.pathname === '/api/session' && siteKey
+      ? { 'X-Turnstile-Site-Key': siteKey } : undefined;
+    return new Response('Unauthorized', { status: 401, headers });
+  }
 
   const statusFailure = await verifyActiveUserStatus(context.env, payload, context.db);
   if (statusFailure) return statusFailure;

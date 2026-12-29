@@ -1,7 +1,8 @@
 import { extractEmail } from '../commonUtils.js';
+import { recordSentBatch } from '../sentEmailRepository.js';
 import { checkMailboxOwnership, recordSentEmail, updateSentEmail } from '../database.js';
 import { cancelEmailInResend, sendBatchWithAutoResend, sendEmailWithAutoResend, updateEmailInResend } from '../emailSender.js';
-import { ensureSentEmailRowAccess, getSentEmailRowByResendId, requireResendApiKey, resolveSendActor, checkSendPermission } from './sendUtils.js';
+import { ensureSentEmailRowAccess, resolveRemoteSend, requireResendApiKey, resolveSendActor, checkSendPermission } from './sendUtils.js';
 
 export async function handleSingleSend(ctx, body) {
   if (ctx.isMock) return new Response('演示模式不可发送', { status: 403 });
@@ -13,7 +14,7 @@ export async function handleSingleSend(ctx, body) {
     if (fromAddr instanceof Response) return fromAddr;
     payload.from = fromAddr;
     const result = await sendEmailWithAutoResend(ctx.resendApiKey, payload);
-    await recordSentPayload(ctx.db, setup.actor.uid, payload, result.id || null);
+    await recordSentEmail(ctx.db, sentPayload(setup.actor.uid, payload, result.id));
     return Response.json({ success: true, id: result.id });
   } catch (e) {
     return new Response('发送失败: ' + e.message, { status: 500 });
@@ -36,8 +37,8 @@ async function validateOwnedFromAddress(ctx, uid, from) {
   return fromAddr;
 }
 
-async function recordSentPayload(db, userId, payload, resendId) {
-  await recordSentEmail(db, {
+function sentPayload(userId, payload, resendId) {
+  return {
     userId,
     resendId,
     fromName: payload.fromName || null,
@@ -48,7 +49,7 @@ async function recordSentPayload(db, userId, payload, resendId) {
     text: payload.text,
     status: 'delivered',
     scheduledAt: payload.scheduledAt || null
-  });
+  };
 }
 
 export async function handleBatchSend(ctx, body) {
@@ -60,8 +61,11 @@ export async function handleBatchSend(ctx, body) {
     const validation = await validateBatchSendItems(ctx, setup.actor.uid, items);
     if (validation instanceof Response) return validation;
     const result = await sendBatchWithAutoResend(ctx.resendApiKey, validation);
-    await recordBatchSendResults(ctx.db, setup.actor.uid, validation, result);
-    return Response.json({ success: true, result });
+    const records = result.flatMap((receipt, index) => receipt.id
+      ? [sentPayload(setup.actor.uid, validation[index], receipt.id)] : []);
+    if (records.length) await recordSentBatch(ctx.db, records);
+    const success = records.length === validation.length;
+    return Response.json({ success, result }, { status: success ? 200 : records.length ? 207 : 502 });
   } catch (e) {
     return new Response('批量发送失败: ' + e.message, { status: 500 });
   }
@@ -92,53 +96,33 @@ async function loadOwnedFromSet(ctx, uid, addresses) {
   return owned;
 }
 
-async function recordBatchSendResults(db, userId, items, result) {
-  const rows = Array.isArray(result) ? result : [];
-  for (let index = 0; index < rows.length; index++) {
-    await recordSentPayload(db, userId, items[index] || {}, rows[index]?.id || null);
-  }
-}
-
 export async function handleSendUpdate(ctx, body) {
   if (ctx.isMock) return new Response('演示模式不可操作', { status: 403 });
   const id = ctx.path.split('/')[3];
   try {
-    const access = await verifySendMutationAccess(ctx, id);
+    const access = await resolveRemoteSend(ctx, id);
     if (access instanceof Response) return access;
     const payload = body ?? await ctx.readJsonBody();
     let data = { ok: true };
     if (payload?.status) await updateSentEmail(ctx.db, id, { status: payload.status }, access.uid);
-    if (payload?.scheduledAt) data = await updateScheduledSend(ctx, id, payload.scheduledAt, access.uid);
+    if (payload?.scheduledAt) {
+      data = await updateEmailInResend(access.key, { id, scheduledAt: payload.scheduledAt });
+      await updateSentEmail(ctx.db, id, { scheduled_at: payload.scheduledAt }, access.uid);
+    }
     return Response.json(data || { ok: true });
   } catch (e) {
     return new Response('更新失败: ' + e.message, { status: 500 });
   }
 }
 
-async function verifySendMutationAccess(ctx, id) {
-  const keyFailure = requireResendApiKey(ctx.resendApiKey);
-  if (keyFailure) return keyFailure;
-  const actor = await resolveSendActor(ctx);
-  if (actor.error) return actor.error;
-  const row = await getSentEmailRowByResendId(ctx, id);
-  if (!row) return new Response('未找到发件记录', { status: 404 });
-  const access = await ensureSentEmailRowAccess(actor.uid, row);
-  return access || { uid: actor.uid };
-}
-
-async function updateScheduledSend(ctx, id, scheduledAt, uid) {
-  const data = await updateEmailInResend(ctx.resendApiKey, { id, scheduledAt });
-  await updateSentEmail(ctx.db, id, { scheduled_at: scheduledAt }, uid);
-  return data;
-}
 
 export async function handleSendCancel(ctx) {
   if (ctx.isMock) return new Response('演示模式不可操作', { status: 403 });
   const id = ctx.path.split('/')[3];
   try {
-    const access = await verifySendMutationAccess(ctx, id);
+    const access = await resolveRemoteSend(ctx, id);
     if (access instanceof Response) return access;
-    const data = await cancelEmailInResend(ctx.resendApiKey, id);
+    const data = await cancelEmailInResend(access.key, id);
     await updateSentEmail(ctx.db, id, { status: 'canceled' }, access.uid);
     return Response.json(data);
   } catch (e) {

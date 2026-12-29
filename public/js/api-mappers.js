@@ -44,6 +44,6 @@ export function mapEmailDetail(item) {
     if (!item) return item;
     const base = mapEmailItem(item);
     const html = base.html || item.html_content || '';
-    const text = base.text || item.content || '';
+    const text = item.content || item.text || item.preview || '';
     return { ...base, html, text };
 }

@@ -1,5 +1,5 @@
 import { createAssetManager } from './assetManager.js';
-import { initDatabase } from './database.js';
+import { getMailDomains } from './commonUtils.js';
 import { getDatabaseWithValidation } from './dbConnectionHelper.js';
 import { authMiddleware, createRouter } from './routes.js';
 import { checkSecurityRateLimit } from './securityRateLimit.js';
@@ -7,29 +7,26 @@ import { applyCorsIfNeeded, buildCorsPreflightResponse, getCorsConfig, isApiPath
 
 const router = createRouter();
 router.use(authMiddleware);
+const configRoutes = new Set(['/api/public/domains', '/api/public/api-key/info']);
 
 export async function handleFetchRequest(request, env, ctx) {
+  const url = new URL(request.url);
+  if (!isApiPath(url.pathname)) {
+    return createAssetManager().handleAssetRequest(request, env, getMailDomains(env));
+  }
   const corsConfig = getCorsConfig(env);
-  if (isCorsPreflight(request)) return buildCorsPreflightResponse(request, corsConfig);
+  if (request.method === 'OPTIONS') return buildCorsPreflightResponse(request, corsConfig);
 
   const rateLimit = await checkSecurityRateLimit(request, env);
   if (rateLimit) return applyCorsIfNeeded(rateLimit, request, corsConfig);
 
-  if (!isApiPath(new URL(request.url).pathname)) {
-    return createAssetManager().handleAssetRequest(request, env, getMailDomains(env));
-  }
-
-  const db = await openFetchDatabase(env);
-  if (db instanceof Response) return db;
-  await initDatabase(db);
-
-  const routeResponse = await router.handle(request, { request, env, ctx, db });
-  if (routeResponse) return applyCorsIfNeeded(routeResponse, request, corsConfig);
-  return createAssetManager().handleAssetRequest(request, env, getMailDomains(env));
-}
-
-function isCorsPreflight(request) {
-  return request.method === 'OPTIONS' && isApiPath(new URL(request.url).pathname);
+  const skipDatabase = request.method === 'GET' && configRoutes.has(url.pathname);
+  const db = skipDatabase ? null : await openFetchDatabase(env);
+  if (db instanceof Response) return applyCorsIfNeeded(db, request, corsConfig);
+  const response = await router.handle(request, { request, url, env, ctx, db, skipDatabase });
+  if (!response) return new Response('Not Found', { status: 404 });
+  if (!response.headers.has('Cache-Control')) response.headers.set('Cache-Control', 'private, no-store');
+  return applyCorsIfNeeded(response, request, corsConfig);
 }
 
 async function openFetchDatabase(env) {
@@ -39,11 +36,4 @@ async function openFetchDatabase(env) {
     console.error('数据库连接失败:', error.message);
     return new Response('数据库连接失败，请检查配置', { status: 500 });
   }
-}
-
-function getMailDomains(env) {
-  return String(env.MAIL_DOMAIN || 'temp.example.com')
-    .split(/[,\s]+/)
-    .map((domain) => domain.trim())
-    .filter(Boolean);
 }

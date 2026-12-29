@@ -76,9 +76,11 @@ async function fetchAllMailboxes(params) {
 
 export const emailAPI = {
     async getEmails(mailboxAddress, options = {}) {
-        const response = await request(`/api/emails?mailbox=${encodeURIComponent(mailboxAddress)}`, options);
-        const list = Array.isArray(response) ? response : (response.emails || []);
-        return { emails: list.map(mapEmailItem) };
+        const path = mailboxAddress ? '/api/emails?mailbox=' + encodeURIComponent(mailboxAddress) : '/api/emails';
+        const response = await request(path, { ...options, conditional: true });
+        if (response.unchanged) return response;
+        const list = Array.isArray(response.data) ? response.data : response.data.emails;
+        return { emails: list.map(mapEmailItem), etag: response.etag };
     },
 
     async getEmail(id, options = {}) {

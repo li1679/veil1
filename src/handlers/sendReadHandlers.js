@@ -3,8 +3,7 @@ import { checkMailboxOwnership } from '../database.js';
 import { getEmailFromResend } from '../emailSender.js';
 import {
   ensureSentEmailRowAccess,
-  getSentEmailRowByResendId,
-  requireResendApiKey,
+  resolveRemoteSend,
   resolveSendActor
 } from './sendUtils.js';
 
@@ -27,12 +26,12 @@ export async function handleSentList(ctx) {
 }
 
 async function loadSentList(ctx, fromAddr, uid) {
-  const limit = Math.min(parseInt(ctx.url.searchParams.get('limit') || '20', 10), 50);
+  const limit = Math.max(1, Math.min(parseInt(ctx.url.searchParams.get('limit'), 10) || 20, 50));
   const { results } = await ctx.db.prepare(`
     SELECT id, resend_id, to_addrs as recipients, subject, created_at, status
     FROM sent_emails
     WHERE from_addr = ? AND (user_id = ? OR user_id IS NULL)
-    ORDER BY datetime(created_at) DESC
+    ORDER BY created_at DESC, id DESC
     LIMIT ?
   `).bind(fromAddr, uid, limit).all();
   return results || [];
@@ -68,20 +67,10 @@ export async function handleRemoteSendLookup(ctx) {
   if (ctx.isMock) return new Response('演示模式不可查询真实发送', { status: 403 });
   const id = ctx.path.split('/')[3];
   try {
-    const keyFailure = requireResendApiKey(ctx.resendApiKey);
-    if (keyFailure) return keyFailure;
-    const actor = await resolveSendActor(ctx);
-    if (actor.error) return actor.error;
-    const access = await verifyResendRowAccess(ctx, id, actor.uid);
-    if (access) return access;
-    return Response.json(await getEmailFromResend(ctx.resendApiKey, id));
+    const access = await resolveRemoteSend(ctx, id);
+    if (access instanceof Response) return access;
+    return Response.json(await getEmailFromResend(access.key, id));
   } catch (e) {
     return new Response('查询失败: ' + e.message, { status: 500 });
   }
-}
-
-export async function verifyResendRowAccess(ctx, id, uid) {
-  const row = await getSentEmailRowByResendId(ctx, id);
-  if (!row) return new Response('未找到发件记录', { status: 404 });
-  return await ensureSentEmailRowAccess(uid, row);
 }

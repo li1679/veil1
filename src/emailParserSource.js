@@ -26,9 +26,33 @@ export function splitHeadersAndBody(input) {
   return { headers: parseHeaders(rawHeaders), body };
 }
 
+const headerUtf8 = new TextDecoder('utf-8', { fatal: true });
+
+// RFC 6532 headers can be literal UTF-8. Decode the wire bytes before folding
+// (a UTF-8 continuation byte can look like whitespace in a binary string).
+// MIME encoded-words and already-decoded Worker headers are handled separately.
+function headerLines(raw) {
+  if (raw instanceof Uint8Array) {
+    try {
+      return headerUtf8.decode(raw).split(/\r?\n/);
+    } catch {
+      // A legacy 8-bit field must not spoil other valid UTF-8 lines.
+      raw = bytesToBinaryString(raw);
+    }
+  }
+  return raw.split(/\r?\n/).map((line) => {
+    if (!/[\x80-\xff]/.test(line) || /[^\x00-\xff]/.test(line)) return line;
+    try {
+      return headerUtf8.decode(Uint8Array.from(line, (char) => char.charCodeAt(0)));
+    } catch {
+      return line;
+    }
+  });
+}
+
 export function parseHeaders(rawHeaders) {
   const headers = {};
-  const lines = rawHeaders.split(/\r?\n/);
+  const lines = headerLines(rawHeaders);
   let lastKey = '';
   for (const line of lines) {
     if (/^\s/.test(line) && lastKey) {
@@ -86,4 +110,22 @@ export function getMimeType(contentType) {
   const raw = String(contentType || '').trim();
   if (!raw) return 'application/octet-stream';
   return raw.split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+}
+
+// Prefer the complete ID when several images share the same local name.
+// Some providers omit the domain from the src, so keep the first alias.
+export function buildCidLookup(attachments) {
+  const exact = new Map();
+  const aliases = new Map();
+  for (const item of attachments) {
+    const id = normalizeContentId(item.contentId);
+    if (!id) continue;
+    if (!exact.has(id)) exact.set(id, item);
+    const local = id.split('@')[0];
+    if (!aliases.has(local)) aliases.set(local, item);
+  }
+  return (value) => {
+    const id = normalizeContentId(value);
+    return id && (exact.get(id) || aliases.get(id.split('@')[0]));
+  };
 }

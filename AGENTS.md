@@ -12,62 +12,15 @@
 - Tool-first: every pixel earns its place by serving a function
 - Quiet confidence — the UI should feel like a well-made instrument, not a showpiece
 
-### Aesthetic Direction
-- **Visual tone**: iOS HIG — native Apple feel with frosted glass, precise spacing, systematic color
-- **Theme**: Light + Dark (system-following, manual toggle)
-- **Primary color**: iOS Blue `#007AFF` (light) / `#0A84FF` (dark) — the single accent color
-- **Favicon gradient**: `#6366f1 → #22d3ee` (indigo→cyan) — kept as brand mark only, not propagated into UI chrome
-- **Anti-references**:
-  - NO "AI purple" (gradient purple/violet aesthetics associated with generic AI products)
-  - NO gratuitous gradients, glow effects, or visual noise in the app UI
-  - NO heavy illustration or mascot-driven design
-- **Typography**: System font stack (`-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter"`)
-- **Icons**: Phosphor Icons (regular + bold weights)
-- **Border radius scale**: 8px (sm) → 12px (md) → 16px (card) → 20px (window)
-- **Shadow scale**: 4 tiers — sm / card / float / knob
-- **Motion**: Purposeful transitions only. Aurora background on login is acceptable as the single immersive moment; app pages stay utilitarian.
+### Design principles
 
-### Design Principles
+- Cool white, graphite, silver and low-saturation ink tones. Express ink in tonal depth and negative space, never a painted landscape, scenery or calligraphy background. Use color sparingly for state and danger.
+- Let layout, hierarchy, spacing and clear actions explain what to do. Remove redundant captions, slogans, instructional paragraphs and decorative badges. If essential context is needed, use an accessible info affordance. Retain form labels, accessible names and explicit consequences for destructive or irreversible actions.
+- Use restrained Liquid Glass for controls, navigation and floating shells, not stacked blur or busy reading surfaces. Use system type, tabular digits, concentric radii, native switches and sheets. The design tokens live in `public/css/app/tokens.css`; keep them authoritative.
+- Prioritize the first usable address, code and copy action. Give immediate feedback, never delay interaction for animation. Stop idle effects, respect reduced motion and transparency, and accommodate long addresses, keyboard users, light/dark/system modes and narrow screens.
 
-1. **Function over decoration** — If a visual element doesn't help the user complete a task faster, remove it. Three clean lines beat one clever abstraction.
+### Technical constraints
 
-2. **Instant feedback** — Every action (copy, generate, delete, refresh) must have immediate, visible confirmation. Toast notifications, state transitions, loading states — all < 200ms perceived.
-
-3. **Information density over whitespace** — This is a power-user tool. Favor compact layouts that show more data per screen. Don't waste vertical space on hero sections or excessive padding.
-
-4. **System-native feel** — Match iOS/macOS platform conventions: SF Pro typography, system color semantics, HIG spacing (8pt grid), native-feeling controls (segmented controls, switches, sheets).
-
-5. **Zero-config defaults** — The app should work perfectly with zero customization. Smart defaults for domain, expiry, prefix mode. One click to generate, one click to copy.
-
-### Design Tokens (from codebase)
-
-```
-Colors (Light):
-  --ios-bg: #F2F2F7
-  --ios-card: #FFFFFF
-  --accent-blue: #007AFF
-  --system-red: #FF3B30
-  --system-green: #34C759
-  --label-primary: #111114
-  --label-secondary: #3C3C4399
-  --label-tertiary: #3C3C434D
-
-Colors (Dark):
-  --ios-bg: #000000
-  --ios-card: #1C1C1E
-  --accent-blue: #0A84FF
-  --system-red: #FF453A
-  --system-green: #32D74B
-  --label-primary: #F5F5F7
-  --label-secondary: #EBEBF599
-
-Spacing: 8pt grid (4, 6, 8, 10, 12, 16, 20, 24, 28, 40px)
-Easing: --ease-out (0.25, 1, 0.5, 1) | --ease-spring (0.19, 1, 0.22, 1)
-```
-
-### Tech Constraints
-- Zero npm dependencies — all code is vanilla JS on Cloudflare Workers
-- No build step — CSS/JS served directly from `public/`
-- Tailwind CSS via CDN on login.html only (candidate for removal)
-- No framework — MPA with ES Modules, global state in page-level JS files
-- Accessibility features should be minimal — no WCAG compliance target, no screen reader optimization, no `prefers-reduced-motion` handling needed
+- Static HTML, CSS, SVG and vanilla JavaScript ES modules under `public/`; no frontend build, runtime npm dependencies or external font/CDN requirement.
+- Cloudflare Workers with D1, R2, Email Routing, scheduled cleanup and the existing security limiter. Wrangler compiles the Rust MIME core for wasm32-unknown-unknown.
+- Fresh deployments only. Maintain D1 schema in `src/databaseSchema.js` and regenerate `d1-init.sql` from `initializationSql()` after schema changes.

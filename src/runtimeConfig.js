@@ -5,6 +5,7 @@ const OPTIONAL_SECRETS = [
   'RECEIVE_TOKEN',
   'PUBLIC_API_KEY',
   'TURNSTILE_SECRET_KEY',
+  'TURNSTILE_SITE_KEY',
   'RESEND_API_KEY',
 ];
 
@@ -66,7 +67,8 @@ function readMissingSecrets(secrets, domains) {
 function readRuntimeWarnings(secrets) {
   const warnings = [];
   if (!secrets.ROOT_ADMIN_TOKEN) warnings.push('ROOT_ADMIN_TOKEN not configured; root override access is disabled');
-  if (!secrets.RECEIVE_TOKEN) warnings.push('RECEIVE_TOKEN not configured; remote /receive is blocked outside localhost');
+  if (!secrets.RECEIVE_TOKEN && !secrets.ROOT_ADMIN_TOKEN) warnings.push('Remote /receive requires ROOT_ADMIN_TOKEN or RECEIVE_TOKEN');
   if (!secrets.TURNSTILE_SECRET_KEY) warnings.push('TURNSTILE_SECRET_KEY not configured; login captcha is disabled');
+  else if (!secrets.TURNSTILE_SITE_KEY) warnings.push('Configure TURNSTILE_SITE_KEY for browser login');
   return warnings;
 }

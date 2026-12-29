@@ -1,39 +1,15 @@
-const ROLE_REDIRECTS = Object.freeze({
-    StrictAdmin: '/admin.html',
-    User: '/user.html',
-    MailboxUser: '/mailbox.html',
-});
+import { getRedirectUrl } from './auth.js';
 
-export function chooseIndexRedirect(user, currentUrl = window.location.href) {
-    if (!user) return '/login.html';
-    const fallback = getDefaultRedirectUrl(user);
-    const requested = readRequestedRedirect(currentUrl);
-    return isSafeRoleRedirect(user, requested) ? requested : fallback;
-}
-
-function getDefaultRedirectUrl(user) {
-    return ROLE_REDIRECTS[user?.role] || '/login.html';
-}
-
-function readRequestedRedirect(currentUrl) {
-    try {
-        const value = new URL(currentUrl, 'https://veil.local').searchParams.get('redirect') || '';
-        return value.startsWith('/') && !value.startsWith('//') ? value : '';
-    } catch (_) {
-        return '';
-    }
-}
-
-function isSafeRoleRedirect(user, target) {
-    if (!target) return false;
-    return target === getDefaultRedirectUrl(user);
+// Only the landing page for the signed-in role is valid, even for deep links.
+export function chooseIndexRedirect(user) {
+    return getRedirectUrl(user);
 }
 
 export async function bootIndexPage({ checkSession, initTheme, location = window.location } = {}) {
     if (typeof initTheme === 'function') initTheme();
     try {
         const user = await checkSession();
-        location.href = chooseIndexRedirect(user, location.href);
+        location.href = chooseIndexRedirect(user);
     } catch (error) {
         console.error('Session check failed:', error);
         renderIndexFailure('会话检查失败，请重试', location);

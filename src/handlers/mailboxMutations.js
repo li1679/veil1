@@ -31,10 +31,9 @@ export async function handleUpdateMailboxRemark(ctx, body) {
     const remark = String(payload.remark ?? '').trim();
     if (!address) return new Response('缺少 address 参数', { status: 400 });
     if (remark.length > MAX_REMARK_LENGTH) return new Response('备注最多200字', { status: 400 });
-    if (!await mailboxExists(ctx, address)) return new Response('邮箱不存在', { status: 404 });
-
-    await ctx.db.prepare('UPDATE mailboxes SET remark = ? WHERE address = ?')
+    const result = await ctx.db.prepare('UPDATE mailboxes SET remark = ? WHERE address = ?')
       .bind(remark ? remark : null, address).run();
+    if (!result.meta.changes) return new Response('邮箱不存在', { status: 404 });
     return Response.json({ success: true, remark });
   } catch (e) {
     return new Response('操作失败: ' + e.message, { status: 500 });
@@ -46,10 +45,9 @@ export async function handleToggleMailboxPin(ctx) {
 
   const address = ctx.url.searchParams.get('address');
   if (!address) return new Response('缺少 address 参数', { status: 400 });
-  const uid = Number(ctx.getJwtPayload()?.userId || 0);
-  if (!uid) return new Response('未登录', { status: 401 });
-
   try {
+    const uid = await ctx.resolveAdminUserId();
+    if (!uid) return new Response('未登录', { status: 401 });
     return Response.json({ success: true, ...(await toggleMailboxPin(ctx.db, address, uid)) });
   } catch (e) {
     return new Response('操作失败: ' + String(e?.message || e || '操作失败'), { status: statusFromMailboxError(e) });
@@ -65,9 +63,8 @@ export async function handleToggleMailboxLogin(ctx, body) {
     const address = String(payload.address || '').trim().toLowerCase();
     const canLogin = readBoolean(payload.can_login, 'can_login');
     if (!address) return new Response('缺少 address 参数', { status: 400 });
-    if (!await mailboxExists(ctx, address)) return new Response('邮箱不存在', { status: 404 });
-
-    await ctx.db.prepare('UPDATE mailboxes SET can_login = ? WHERE address = ?').bind(canLogin ? 1 : 0, address).run();
+    const result = await ctx.db.prepare('UPDATE mailboxes SET can_login = ? WHERE address = ?').bind(canLogin ? 1 : 0, address).run();
+    if (!result.meta.changes) return new Response('邮箱不存在', { status: 404 });
     return Response.json({ success: true, can_login: canLogin });
   } catch (e) {
     if (e instanceof RequestValidationError) return new Response(e.message, { status: 400 });
@@ -104,12 +101,21 @@ export async function handleBatchToggleLogin(ctx, body) {
     const prepared = prepareBatchTogglePayload(payload);
     if (prepared instanceof Response) return prepared;
 
-    const existingMailboxes = await loadExistingMailboxes(ctx, prepared.addressMap);
-    const statements = buildBatchToggleStatements(ctx, prepared, existingMailboxes);
-    const batchResult = await runBatchToggleStatements(ctx, statements);
-    if (batchResult instanceof Response) return batchResult;
-
-    return Response.json(buildBatchToggleResponse(payload.addresses, prepared.failures, batchResult));
+    const { addressMap, failures, canLogin } = prepared;
+    const { results } = await ctx.db.prepare(`
+      UPDATE mailboxes SET can_login = ?
+      WHERE address IN (SELECT value FROM json_each(?)) RETURNING address
+    `).bind(canLogin ? 1 : 0, JSON.stringify([...addressMap.keys()])).all();
+    const updated = new Set(results.map(row => row.address));
+    const successes = [];
+    for (const address of addressMap.keys()) {
+      if (updated.has(address)) successes.push({ address, success: true, updated: true });
+      else failures.push({ address, success: false, error: '邮箱不存在' });
+    }
+    return Response.json({
+      success: !failures.length, total: payload.addresses.length,
+      success_count: successes.length, fail_count: failures.length, results: [...failures, ...successes]
+    });
   } catch (e) {
     if (e instanceof RequestValidationError) return new Response(e.message, { status: 400 });
     return new Response('操作失败: ' + e.message, { status: 500 });
@@ -132,67 +138,38 @@ function prepareBatchTogglePayload(payload) {
   return { addressMap, failures, canLogin: readBoolean(payload.can_login, 'can_login') };
 }
 
-async function loadExistingMailboxes(ctx, addressMap) {
-  if (addressMap.size === 0) return new Set();
-  const addressList = Array.from(addressMap.keys());
-  const placeholders = addressList.map(() => '?').join(',');
-  const { results } = await ctx.db.prepare(`SELECT address FROM mailboxes WHERE address IN (${placeholders})`)
-    .bind(...addressList).all();
-  return new Set((results || []).map((row) => row.address));
-}
 
-function buildBatchToggleStatements(ctx, prepared, existingMailboxes) {
-  const statements = [];
-  for (const [address] of prepared.addressMap) {
-    if (!existingMailboxes.has(address)) {
-      prepared.failures.push({ address, success: false, error: '邮箱不存在' });
-      continue;
-    }
-    const stmt = ctx.db.prepare('UPDATE mailboxes SET can_login = ? WHERE address = ?')
-      .bind(prepared.canLogin ? 1 : 0, address);
-    statements.push({ stmt, address });
+export async function handleBatchDeleteMailboxes(ctx, body) {
+  if (ctx.isMock || !ctx.isStrictAdmin()) return new Response('Forbidden', { status: 403 });
+  const { ids } = body ?? await ctx.readJsonBody();
+  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_BATCH_MAILBOXES ||
+      new Set(ids).size !== ids.length || ids.some(id => !Number.isSafeInteger(id) || id <= 0)) {
+    return Response.json({ error: 'ids 必须包含 1–100 个不重复的邮箱数字 ID' }, { status: 400 });
   }
-  return statements;
-}
-
-async function runBatchToggleStatements(ctx, statements) {
   try {
-    const batchResults = statements.length > 0
-      ? await ctx.db.batch(statements.map((item) => item.stmt))
-      : [];
-    return mapBatchToggleResults(statements, batchResults);
-  } catch (e) {
-    console.error('批量操作执行失败:', e);
-    return new Response('批量操作失败: ' + e.message, { status: 500 });
+    // Target immutable ids so a re-created address is not deleted. The message
+    // trigger queues object deletion in this same transaction.
+    const keys = JSON.stringify(ids);
+    const [owners, , deleted] = await ctx.db.batch([
+      ctx.db.prepare('DELETE FROM user_mailboxes WHERE mailbox_id IN (SELECT value FROM json_each(?)) RETURNING user_id').bind(keys),
+      ctx.db.prepare('DELETE FROM messages WHERE mailbox_id IN (SELECT value FROM json_each(?))').bind(keys),
+      ctx.db.prepare('DELETE FROM mailboxes WHERE id IN (SELECT value FROM json_each(?)) RETURNING id, address').bind(keys)
+    ]);
+    const { invalidateMailboxCache, invalidateSystemStatCache, invalidateUserQuotaCache } = await import('../cacheHelper.js');
+    for (const row of owners.results) invalidateUserQuotaCache(ctx.db, row.user_id);
+    for (const row of deleted.results) invalidateMailboxCache(ctx.db, row.address);
+    invalidateSystemStatCache(ctx.db, 'total_mailboxes');
+    const removed = new Set(deleted.results.map(row => row.id));
+    const results = ids.map(id => removed.has(id)
+      ? { id, success: true } : { id, success: false, error: '邮箱不存在' });
+    return Response.json({
+      total: ids.length, success: removed.size === ids.length, success_count: removed.size,
+      fail_count: ids.length - removed.size, results
+    });
+  } catch (error) {
+    console.error('Bulk mailbox deletion failed', error.message);
+    return Response.json({ error: '批量删除失败' }, { status: 500 });
   }
-}
-
-function mapBatchToggleResults(statements, batchResults) {
-  let successCount = 0;
-  let failCount = 0;
-  const results = [];
-  for (let index = 0; index < batchResults.length; index++) {
-    const result = batchResults[index];
-    const operation = statements[index];
-    if (result.success !== false && result.meta?.changes > 0) {
-      successCount++;
-      results.push({ address: operation.address, success: true, updated: true });
-    } else {
-      failCount++;
-      results.push({ address: operation.address, success: false, error: result.error || '操作失败' });
-    }
-  }
-  return { successCount, failCount, results };
-}
-
-function buildBatchToggleResponse(addresses, failures, batchResult) {
-  return {
-    success: failures.length === 0 && batchResult.failCount === 0,
-    success_count: batchResult.successCount,
-    fail_count: batchResult.failCount + failures.length,
-    total: addresses.length,
-    results: [...failures, ...batchResult.results]
-  };
 }
 
 export async function handleDeleteMailbox(ctx) {

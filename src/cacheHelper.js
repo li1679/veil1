@@ -69,15 +69,19 @@ export function invalidateMailboxCache(db, address) {
   getCaches(db).mailboxIds.delete(String(address || '').trim().toLowerCase());
 }
 
+export function userQuotaStatement(db, userId) {
+  return db.prepare(`
+    SELECT mailbox_limit AS "limit",
+      (SELECT COUNT(*) FROM user_mailboxes WHERE user_id = users.id) AS used
+    FROM users WHERE id = ?
+  `).bind(userId);
+}
+
 export async function getCachedUserQuota(db, userId, { fresh = false } = {}) {
   return readThrough(db, 'userQuotas', userId, async () => {
-    const { results } = await db.prepare(`
-      SELECT mailbox_limit AS quota_limit,
-        (SELECT COUNT(1) FROM user_mailboxes WHERE user_id = users.id) AS used
-      FROM users WHERE id = ? LIMIT 1
-    `).bind(userId).all();
+    const { results } = await userQuotaStatement(db, userId).all();
     if (!results?.length) throw new Error('用户不存在');
-    return { used: results[0].used, limit: results[0].quota_limit };
+    return results[0];
   }, fresh);
 }
 

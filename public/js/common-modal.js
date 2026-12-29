@@ -41,6 +41,21 @@ function focusFirstElement(modal) {
     modal.focus();
 }
 
+// A message row can be replaced when its read state changes underneath a sheet.
+function rememberFocus(modalId) {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    const row = active.closest('[data-row-key]');
+    const parent = row?.parentElement;
+    const action = active.closest('[data-action]')?.dataset.action;
+    modalLastFocus.set(modalId, () => {
+        if (active.isConnected) return active;
+        if (!parent?.isConnected || !action) return null;
+        const item = Array.from(parent.children).find(el => el.dataset.rowKey === row.dataset.rowKey);
+        return item?.querySelector('[data-action="' + CSS.escape(action) + '"]');
+    });
+}
+
 function handleModalKeydown(event) {
     const modal = getTopModal();
     if (!modal) return;
@@ -50,9 +65,18 @@ function handleModalKeydown(event) {
 
 function handleModalEscape(event, modal) {
     const modalId = modal.id || '';
-    if (!modalId || modalId === 'iosAlertModal') return;
+    if (!modalId) return;
     event.preventDefault();
-    closeModal(modalId);
+    if (modalId === 'iosAlertModal') {
+        if (!confirming) closeIOSAlert();
+        return;
+    }
+    requestDismiss(modal);
+}
+
+function requestDismiss(modal) {
+    const event = new Event('modal:dismiss', { cancelable: true });
+    if (modal.dispatchEvent(event)) closeModal(modal.id);
 }
 
 function trapModalFocus(event, modal) {
@@ -83,7 +107,13 @@ function handleModalOverlayClick(event) {
     if (!target.classList.contains('modal-overlay')) return;
     if (!target.classList.contains('active')) return;
     if (event.target !== target || target.id === 'iosAlertModal') return;
-    closeModal(target.id);
+    requestDismiss(target);
+}
+
+function setPageInert(inert) {
+    for (const page of document.querySelectorAll('#app-view, .mobile-tab-bar, .user-layout, .mailbox-layout')) {
+        page.inert = inert;
+    }
 }
 
 function ensureModalA11y() {
@@ -97,39 +127,70 @@ export function openModal(modalId) {
     const modal = document.getElementById(modalId);
     if (!modal) return;
     ensureModalA11y();
-    if (!modalStack.includes(modalId)) modalStack.push(modalId);
-    const active = document.activeElement;
-    if (active instanceof HTMLElement) modalLastFocus.set(modalId, active);
+    const previous = getTopModal();
+    if (previous === modal) return;
+    rememberFocus(modalId);
+    if (previous) {
+        previous.inert = true;
+    } else setPageInert(true);
+    modalStack.push(modalId);
+    modal.style.zIndex = String(2000 + modalStack.length);
     modal.setAttribute('aria-hidden', 'false');
     modal.setAttribute('role', 'dialog');
     modal.setAttribute('aria-modal', 'true');
     modal.classList.add('active');
     document.body.classList.add('has-open-modal');
-    setTimeout(() => focusFirstElement(modal), 0);
+    if (!modal.hasAttribute('aria-label') && !modal.hasAttribute('aria-labelledby')) {
+        const title = modal.querySelector('h2,h3,.sheet-title');
+        if (title) {
+            title.id ||= modalId + 'Title';
+            modal.setAttribute('aria-labelledby', title.id);
+        }
+    }
+    setTimeout(() => { if (modal === getTopModal() && !modal.contains(document.activeElement)) focusFirstElement(modal); }, 0);
 }
 
 export function closeModal(modalId) {
     const modal = document.getElementById(modalId);
     if (!modal) return;
     if (modalId === 'iosAlertModal' && confirming) return;
+    if (modal.contains(document.activeElement)) document.activeElement.blur();
     modal.classList.remove('active');
+    modal.inert = false;
     modal.setAttribute('aria-hidden', 'true');
     modal.dispatchEvent(new Event('modal:closed'));
     const index = modalStack.lastIndexOf(modalId);
     if (index >= 0) modalStack.splice(index, 1);
-    const fallback = modalLastFocus.get(modalId);
+    const restore = modalLastFocus.get(modalId);
     modalLastFocus.delete(modalId);
+    // Closing the underlying sheet while its confirmation is open transfers
+    // focus restoration to that confirmation rather than a now-hidden button.
+    if (index >= 0 && index < modalStack.length) {
+        modalLastFocus.set(modalStack[index], restore);
+        return;
+    }
     const topModal = getTopModal();
-    if (topModal) return setTimeout(() => focusFirstElement(topModal), 0);
-    document.body.classList.remove('has-open-modal');
-    if (fallback instanceof HTMLElement) setTimeout(() => fallback.focus(), 0);
+    if (topModal) {
+        topModal.inert = false;
+    } else {
+        document.body.classList.remove('has-open-modal');
+        setPageInert(false);
+    }
+    const fallback = restore?.();
+    if (fallback instanceof HTMLElement && (!topModal || topModal.contains(fallback))) {
+        fallback.focus({ preventScroll: true });
+    } else if (topModal) focusFirstElement(topModal);
+    else document.querySelector('.view-section.active .generate-btn, .user-content .generate-btn, [data-command-click="copyMailbox"]')?.focus({ preventScroll: true });
 }
 
-export function openIOSAlert(title, desc, confirmCallback) {
+export function openIOSAlert(title, desc, confirmCallback, confirmLabel = '删除', { destructive = true } = {}) {
     const titleEl = document.getElementById('iosAlertTitle');
     const descEl = document.getElementById('iosAlertDesc');
     if (titleEl) titleEl.textContent = title;
     if (descEl) descEl.textContent = desc;
+    const confirm = document.getElementById('iosAlertConfirmBtn');
+    confirm.textContent = confirmLabel;
+    confirm.classList.toggle('destruct', destructive);
     pendingAlertAction = confirmCallback;
     openModal('iosAlertModal');
 }

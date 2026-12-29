@@ -1,24 +1,15 @@
 import { actions } from './page-actions.js';
+import { fillUserModal, readUserFormData, validateUserForm } from './admin-user-form.js';
 import { renderUserTableView } from './admin-user-table.js';
 import { canManageUsers, isLockedUser, renderDomainOptions } from './admin-utils.js';
 import { runExclusive, updateBatchProgress } from './async-actions.js';
 import { renderUiState } from './ui-state.js';
 export const createAdminUsersController = ({ state, deps, domainSelector }) => {
-    const { userAPI, showToast, openIOSAlert, openModal, closeModal, animateDelete, animateBatchDelete } = deps;
+    const { userAPI, showToast, openIOSAlert, openModal, closeModal, animateDelete } = deps;
     let loadController = null;
     const mailboxLoads = new Set();
-    function normalizeUserList(list) {
-        const normalized = (list || []).map((user) => ({ ...user, is_super_admin: Boolean(user?.is_super_admin) }));
-        return [
-            ...normalized.filter((user) => user.is_super_admin),
-            ...normalized.filter((user) => !user.is_super_admin),
-        ];
-    }
     function ensureManageAccess(user = null) {
-        if (!canManageUsers(state)) {
-            showToast('无权限');
-            return false;
-        }
+        if (!canManageUsers(state)) return false;
         if (user && isLockedUser(user)) {
             showToast('超级管理员不可修改');
             return false;
@@ -34,7 +25,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
         try {
             const response = await userAPI.getUsers({ page, limit, offset: (page - 1) * limit }, { signal: controller.signal });
             if (controller !== loadController) return;
-            state.users = normalizeUserList(response.users);
+            state.users = response.users.sort((a, b) => Number(isLockedUser(b)) - Number(isLockedUser(a)));
             Object.assign(state.usersPage, response.pagination);
             if (page > state.usersPage.totalPages) { state.usersPage.page = state.usersPage.totalPages; return loadUsers(); }
             const visible = new Set(state.users.map((user) => user.id));
@@ -45,7 +36,8 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
             for (const id of state.expandedUserIds) if (visible.has(id)) void loadUserMailboxes(id);
         } catch (error) {
             if (error.name === 'AbortError') return;
-            document.getElementById('userTableBody').innerHTML = renderUiState({ title: error.message || '加载用户失败', description: '切换到其他页面后重试', tone: 'error' });
+            document.getElementById('userTableBody').innerHTML = renderUiState({ title: error.message || '加载用户失败', tone: 'error' })
+                + '<button class="text-button retry-table" data-command-click="retryUsers">重试</button>';
         } finally {
             if (controller === loadController) document.getElementById('userTableBody').setAttribute('aria-busy', 'false');
         }
@@ -66,15 +58,12 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
 
     function renderUserPagination() {
         const page = state.usersPage;
-        document.getElementById('userPageInfo').textContent = `第 ${page.page}/${page.totalPages} 页 · ${page.total} 位用户`;
+        const info = document.getElementById('userPageInfo');
+        info.textContent = `第 ${page.page}/${page.totalPages} 页 · ${page.total} 位用户`;
         document.getElementById('userPrevBtn').disabled = page.page <= 1;
         document.getElementById('userNextBtn').disabled = page.page >= page.totalPages;
     }
 
-    async function loadUserFilter() {
-        try { state.userOptions = await userAPI.getUserOptions(); renderUserFilter(); }
-        catch (error) { showToast(error.message || '加载用户筛选失败'); }
-    }
     function renderUserTable() {
         renderUserTableView({
             state,
@@ -83,19 +72,6 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
             isLockedUser,
             updateUserBatchBar,
         });
-    }
-    function renderUserFilter() {
-        const filter = document.getElementById('userFilter');
-        if (!filter) return;
-        const currentValue = String(filter.value || '');
-        const options = ['<option value="">全部用户</option>', ...state.userOptions.map((user) => renderUserFilterOption(user, currentValue))];
-        filter.innerHTML = options.filter(Boolean).join('');
-    }
-    function renderUserFilterOption(user, currentValue) {
-        const id = user && typeof user.id !== 'undefined' ? String(user.id) : '';
-        if (!id) return '';
-        const username = deps.escapeHtml(String(user?.username || ''));
-        return `<option value="${id}" ${id === currentValue ? 'selected' : ''}>${username}</option>`;
     }
 
     function updateUserBatchBar() {
@@ -107,6 +83,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     }
 
     function registerActions() {
+        actions.retryUsers = loadUsers;
         actions.gotoUserPage = (direction) => {
             const page = state.usersPage;
             const next = page.page + (direction === 'next' ? 1 : -1);
@@ -118,13 +95,19 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
         actions.toggleSelectUser = toggleSelectUser;
         actions.toggleSelectAllUsers = toggleSelectAllUsers;
         actions.cancelUserSelection = cancelUserSelection;
-        actions.toggleSendPermission = toggleSendPermission;
-        actions.changeUserStatus = changeUserStatus;
+        actions.toggleSendPermission = id => runExclusive('can-send-' + id, () => toggleSendPermission(id));
+        actions.changeUserStatus = (id, status) => runExclusive('status-' + id, () => changeUserStatus(id, status));
         actions.deleteUser = deleteUser;
         actions.batchDeleteUsers = batchDeleteUsers;
         actions.openUserModal = openUserModal;
         actions.openEditUser = openEditUser;
-        actions.saveUser = () => runExclusive('save-user', saveUser, { button: document.querySelector('[data-command-click="saveUser"]'), label: '保存中…' });
+        actions.saveUser = () => {
+            const save = () => runExclusive('save-user', saveUser, { button: document.querySelector('[data-command-click="saveUser"]'), label: '保存中…' });
+            if (document.getElementById('editUserId').value && document.getElementById('inputPassword').value) {
+                return openIOSAlert('更新登录密码？', '保存后，用户的原密码将失效。', save, '保存');
+            }
+            return save();
+        };
         actions.openAssignModal = openAssignModal;
         actions.confirmAssignEmail = () => runExclusive('assign-mailbox', confirmAssignEmail, { button: document.querySelector('[data-command-click="confirmAssignEmail"]'), label: '分配中…' });
         actions.deleteSubEmail = deleteSubEmail;
@@ -151,14 +134,11 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
 
     function toggleSelectAllUsers() {
         if (!canManageUsers(state)) return;
-        const checkbox = document.getElementById('selectAllUsersCheckbox');
         const selectableUsers = state.users.filter((user) => !isLockedUser(user));
         if (state.selectedUserIds.size === selectableUsers.length) {
             state.selectedUserIds.clear();
-            checkbox.classList.remove('checked'); checkbox.setAttribute('aria-checked', 'false');
         } else {
             selectableUsers.forEach((user) => state.selectedUserIds.add(user.id));
-            checkbox.classList.add('checked'); checkbox.setAttribute('aria-checked', 'true');
         }
         renderUserTable();
     }
@@ -166,8 +146,6 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     function cancelUserSelection() {
         if (!canManageUsers(state)) return;
         state.selectedUserIds.clear();
-        const checkbox = document.getElementById('selectAllUsersCheckbox');
-        checkbox.classList.remove('checked'); checkbox.setAttribute('aria-checked', 'false');
         renderUserTable();
     }
 
@@ -187,20 +165,23 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     async function changeUserStatus(userId, status) {
         const user = state.users.find((item) => item.id === userId);
         if (!user || !ensureManageAccess(user)) return;
+        const select = document.querySelector('#user-block-' + userId + ' .status-select');
+        select.disabled = true;
         try {
             await userAPI.update(userId, { status });
             user.status = status;
             renderUserTable();
             showToast('状态已更新');
         } catch (error) {
+            select.value = user.status;
             showToast(error.message || '操作失败');
-        }
+        } finally { select.disabled = false; }
     }
 
     function deleteUser(userId) {
         const user = state.users.find((item) => item.id === userId);
         if (!user || !ensureManageAccess(user)) return;
-        openIOSAlert('删除用户', '确定要删除此用户吗？操作无法撤销。', async () => removeUser(userId));
+        openIOSAlert('删除 ' + user.username + '？', '账户、专属邮箱及其邮件将永久删除。共享邮箱会保留。', () => removeUser(userId));
     }
 
     async function removeUser(userId) {
@@ -212,6 +193,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
                 renderUserTable();
             });
             showToast('已删除用户');
+            await loadUsers();
         } catch (error) {
             showToast(error.message || '删除失败');
         }
@@ -221,7 +203,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
         if (!canManageUsers(state)) return showToast('无权限');
         const count = state.selectedUserIds.size;
         if (count === 0) return;
-        openIOSAlert('批量删除用户', `确定删除选中的 ${count} 位用户吗？`, async () => removeSelectedUsers(count));
+        openIOSAlert(`删除 ${count} 位用户？`, '账户、专属邮箱及其邮件将永久删除。共享邮箱会保留。', () => removeSelectedUsers(count));
     }
 
     async function removeSelectedUsers(count) {
@@ -233,7 +215,6 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
             succeeded.forEach((id) => state.selectedUserIds.delete(id));
             renderUserTable();
             await loadUsers();
-            await loadUserFilter();
             showToast(result.fail_count ? `删除 ${result.success_count} 位，失败 ${result.fail_count} 位：${result.results.find((item) => !item.success).error}` : `已删除 ${result.success_count} 位用户`);
         } catch (error) {
             showToast(error.message || '删除失败');
@@ -242,7 +223,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
 
     function openUserModal() {
         if (!canManageUsers(state)) return showToast('无权限');
-        fillUserModal({ id: '', name: '', username: '', password: '', quota: 10, canSend: false, initialEmail: true });
+        fillUserModal({ id: '', name: '', username: '', quota: 10, canSend: false });
         const domainSelect = document.getElementById('inputInitialDomain');
         renderDomainOptions(domainSelect, domainSelector.getSelectedDomain(), domainSelector, deps.escapeHtml);
         openModal('userModal');
@@ -251,60 +232,24 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     function openEditUser(userId) {
         const user = state.users.find((item) => item.id === userId);
         if (!user || !ensureManageAccess(user)) return;
-        fillUserModal({ id: user.id, name: user.name || '', username: user.username, password: '', quota: user.quota ?? 10, canSend: user.can_send, initialEmail: false });
+        fillUserModal({ id: user.id, name: user.name || '', username: user.username, quota: user.quota ?? 10, canSend: user.can_send });
         openModal('userModal');
-    }
-
-    function fillUserModal(values) {
-        document.getElementById('modalTitle').textContent = values.id ? '编辑用户' : '新增用户';
-        document.getElementById('editUserId').value = values.id;
-        document.getElementById('inputName').value = values.name;
-        document.getElementById('inputLoginUsername').value = values.username;
-        document.getElementById('inputPassword').value = values.password;
-        document.getElementById('inputQuota').value = values.quota;
-        const sendSwitch = document.getElementById('inputSendSwitch');
-        sendSwitch.classList.toggle('on', Boolean(values.canSend)); sendSwitch.setAttribute('aria-checked', values.canSend ? 'true' : 'false');
-        document.getElementById('inputInitialEmail').value = '';
-        document.getElementById('initialEmailRow').style.display = values.initialEmail ? 'block' : 'none';
     }
 
     async function saveUser() {
         if (!canManageUsers(state)) return showToast('无权限');
-        const userData = readUserFormData();
-        if (!userData.username) return showToast('请填写用户名');
-        if (!userData.id && !userData.password) return showToast('请填写密码');
-        if (!Number.isInteger(userData.quota) || userData.quota < 0 || userData.quota > 999999) return showToast('配额必须为0-999999的整数');
-        if (userData.password && (userData.password.length < 6 || userData.password.length > 128)) return showToast('密码长度必须为6-128位');
+        const data = readUserFormData();
+        const error = validateUserForm(data);
+        if (error) return showToast(error);
         try {
-            if (userData.id) await userAPI.update(userData.id, userData);
-            else await userAPI.create(userData);
-            showToast(userData.id ? '已更新' : '已创建');
+            const result = data.id ? await userAPI.update(data.id, data) : await userAPI.create(data);
             closeModal('userModal');
+            if (result.assignmentError) showToast('用户已创建，但初始邮箱分配失败：' + result.assignmentError);
+            else showToast(data.id ? '已更新' : '已创建');
             await loadUsers();
-            await loadUserFilter();
         } catch (error) {
             showToast(error.message || '保存失败');
         }
-    }
-
-    function readUserFormData() {
-        const id = document.getElementById('editUserId').value;
-        const userData = {
-            id,
-            name: document.getElementById('inputName').value.trim(),
-            username: document.getElementById('inputLoginUsername').value.trim(),
-            password: document.getElementById('inputPassword').value,
-            quota: Number(document.getElementById('inputQuota').value),
-            can_send: document.getElementById('inputSendSwitch').classList.contains('on'),
-        };
-        if (!id) addInitialMailbox(userData);
-        return userData;
-    }
-
-    function addInitialMailbox(userData) {
-        const prefix = document.getElementById('inputInitialEmail').value.trim();
-        if (!prefix) return;
-        userData.initial_mailbox = { prefix, domain: document.getElementById('inputInitialDomain').value };
     }
 
     function openAssignModal(userId) {
@@ -334,7 +279,7 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     function deleteSubEmail(userId, mailboxId) {
         const user = state.users.find((item) => item.id === userId);
         if (!user || !ensureManageAccess(user)) return;
-        openIOSAlert('取消分配', '仅取消该用户与邮箱的关联，邮箱本身及其他用户的关联会保留。', async () => removeSubEmail(userId, mailboxId));
+        openIOSAlert('取消分配？', '该用户将失去邮箱访问权限。邮箱及其他用户的权限会保留。', () => removeSubEmail(userId, mailboxId), '取消分配');
     }
 
     async function removeSubEmail(userId, mailboxId) {
@@ -348,5 +293,5 @@ export const createAdminUsersController = ({ state, deps, domainSelector }) => {
     }
 
     registerActions();
-    return { loadUsers, loadUserFilter, renderUserFilter, renderUserTable };
+    return { loadUsers, renderUserTable };
 };

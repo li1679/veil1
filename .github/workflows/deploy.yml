@@ -30,12 +30,19 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22'
+      - name: Install Rust Wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Verify mail kernel and API
+        run: |
+          cargo build --locked --release --target wasm32-unknown-unknown --target-dir rust/email-mime/target --manifest-path rust/email-mime/Cargo.toml
+          node --test tests/email-mime-wasm.test.mjs tests/mail-api.test.mjs
       - name: Resolve account and prepare first deployment
         env:
           CF_CREDENTIAL: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CLOUDFLARE }}
           CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           VEIL_MAIL_DOMAINS: ${{ vars.VEIL_MAIL_DOMAINS }}
           VEIL_ADMIN_PASSWORD: ${{ secrets.VEIL_ADMIN_PASSWORD }}
+          VEIL_ROOT_ADMIN_TOKEN: ${{ secrets.VEIL_ROOT_ADMIN_TOKEN }}
         run: |
           node --input-type=module <<'NODE'
           import { randomBytes } from 'node:crypto';
@@ -76,6 +83,8 @@ jobs:
           const environment = process.env.GITHUB_ENV;
           appendFileSync(environment, `CLOUDFLARE_API_TOKEN=${token}\nCLOUDFLARE_ACCOUNT_ID=${account}\n`);
 
+          const bindings = {};
+          if (process.env.VEIL_ROOT_ADMIN_TOKEN) bindings.ROOT_ADMIN_TOKEN = process.env.VEIL_ROOT_ADMIN_TOKEN.trim();
           if (!workers.some(worker => worker.id === 'veil')) {
             const domains = [...new Set(process.env.VEIL_MAIL_DOMAINS.toLowerCase().split(',').map(domain => domain.trim()).filter(Boolean))];
             const validDomain = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -83,18 +92,19 @@ jobs:
               throw new Error('Set VEIL_MAIL_DOMAINS to comma-separated receiving domains');
             }
             if (!process.env.VEIL_ADMIN_PASSWORD) throw new Error('Set the VEIL_ADMIN_PASSWORD repository secret');
-            const directory = mkdtempSync(join(process.env.RUNNER_TEMP, 'veil-secrets-'));
-            const secretsFile = join(directory, 'secrets.json');
-            writeFileSync(secretsFile, JSON.stringify({
+            Object.assign(bindings, {
               MAIL_DOMAIN: domains.join(','),
               ADMIN_PASSWORD: process.env.VEIL_ADMIN_PASSWORD,
               JWT_TOKEN: randomBytes(32).toString('hex'),
-            }), { mode: 0o600 });
+            });
+          }
+          if (Object.keys(bindings).length) {
+            const directory = mkdtempSync(join(process.env.RUNNER_TEMP, 'veil-secrets-'));
+            const secretsFile = join(directory, 'secrets.json');
+            writeFileSync(secretsFile, JSON.stringify(bindings), { mode: 0o600 });
             appendFileSync(environment, `VEIL_SECRETS_FILE=${secretsFile}\n`);
           }
           NODE
-      - name: Install Rust Wasm target
-        run: rustup target add wasm32-unknown-unknown
       - name: Deploy Worker
         shell: bash
         run: |

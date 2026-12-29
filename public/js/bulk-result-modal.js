@@ -3,6 +3,7 @@ import { closeModal, openModal } from './common-modal.js';
 import { copyText } from './common-clipboard.js';
 import { escapeHtml } from './common-html.js';
 import { showToast } from './common-toast.js';
+import { formatExpiry } from './common-time.js';
 
 const BULK_MODAL_ID = 'bulkResultModal';
 let lastBulkAddresses = [];
@@ -31,7 +32,7 @@ export function showBulkResult(result) {
 function renderAddressRow(item) {
     const address = escapeHtml(String(item?.address || ''));
     const expires = item?.expires
-        ? `<span class="bulk-result-expires">到期 ${escapeHtml(String(item.expires))}</span>`
+        ? `<span class="bulk-result-expires">到期 ${escapeHtml(formatExpiry(item.expires))}</span>`
         : '';
     return `<div class="bulk-result-row" role="listitem">
         <div class="bulk-result-main"><span class="bulk-result-email">${address}</span>${expires}</div>

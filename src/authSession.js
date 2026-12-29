@@ -1,4 +1,5 @@
 import { getTotalMailboxCount } from './database.js';
+import { getMailDomains } from './commonUtils.js';
 import { getDatabaseWithValidation } from './dbConnectionHelper.js';
 
 const ADMIN_MAILBOX_LIMIT = 999999;
@@ -14,7 +15,9 @@ export async function handleSession(context) {
   const { state, response } = await loadSessionState(env, identity, context.db);
   if (response) return response;
 
-  return Response.json(createSessionPayload(identity, state), { headers: { 'Cache-Control': 'no-store' } });
+  const session = createSessionPayload(identity, state);
+  if (identity.role !== 'mailbox') session.domains = getMailDomains(env);
+  return Response.json(session, { headers: { 'Cache-Control': 'no-store' } });
 }
 
 function createSessionIdentity(authPayload, env) {

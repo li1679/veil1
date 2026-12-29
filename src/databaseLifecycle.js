@@ -1,49 +1,23 @@
 import { clearExpiredCache } from './cacheHelper.js';
-import { ensureIntegritySchema } from './databaseIntegrity.js';
-import {
-  REQUIRED_SCHEMA,
-  createSchemaIndexes,
-  createSchemaTables,
-  validateRequiredSchema
-} from './databaseSchema.js';
+import { SCHEMA_SQL, validateRequiredSchema } from './databaseSchema.js';
 
 const initializations = new WeakMap();
 
-export async function initDatabase(db) {
+export function initDatabase(db) {
   clearExpiredCache(db);
   let initialization = initializations.get(db);
   if (!initialization) {
-    initialization = performFirstTimeSetup(db).catch((error) => {
-      initializations.delete(db);
-      console.error('数据库初始化失败:', error);
-      throw error;
-    });
+    initialization = validateRequiredSchema(db)
+      .then((ready) => ready ? undefined : setupDatabase(db))
+      .catch((error) => {
+        initializations.delete(db);
+        throw error;
+      });
     initializations.set(db, initialization);
   }
-  await initialization;
-}
-
-async function performFirstTimeSetup(db) {
-  if (!(await hasRequiredTables(db))) {
-    await createSchemaTables(db);
-  }
-  await ensureIntegritySchema(db);
-  await validateRequiredSchema(db);
-  await createSchemaIndexes(db);
-}
-
-async function hasRequiredTables(db) {
-  try {
-    await db.batch(Object.keys(REQUIRED_SCHEMA).map((table) => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`)));
-    return true;
-  } catch (_) {
-    return false;
-  }
+  return initialization;
 }
 
 export async function setupDatabase(db) {
-  await createSchemaTables(db);
-  await ensureIntegritySchema(db);
-  await validateRequiredSchema(db);
-  await createSchemaIndexes(db);
+  await db.batch(SCHEMA_SQL.map((sql) => db.prepare(sql)));
 }

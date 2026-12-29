@@ -2,6 +2,7 @@ import { handleCreate, handleGenerate, handleGenerateBulk } from './mailboxCreat
 import { handleListMailboxes } from './mailboxList.js';
 import {
   handleBatchToggleLogin,
+  handleBatchDeleteMailboxes,
   handleChangeMailboxPassword,
   handleDeleteMailbox,
   handleResetMailboxPassword,
@@ -32,6 +33,7 @@ export async function handleMailboxApi(ctx, body) {
   if (path === '/api/mailboxes/toggle-login' && request.method === 'POST') return handleToggleMailboxLogin(ctx, body);
   if (path === '/api/mailboxes/change-password' && request.method === 'POST') return handleChangeMailboxPassword(ctx, body);
   if (path === '/api/mailboxes/batch-toggle-login' && request.method === 'POST') return handleBatchToggleLogin(ctx, body);
+  if (path === '/api/mailboxes/batch-delete' && request.method === 'POST') return handleBatchDeleteMailboxes(ctx, body);
   if (path === '/api/mailboxes' && request.method === 'DELETE') return handleDeleteMailbox(ctx);
   if (path === '/api/mailbox/password' && request.method === 'PUT') return handleMailboxSelfPasswordUpdate(ctx, body);
 

@@ -1,75 +1,15 @@
-﻿# 使用 Resend 发送邮件（密钥获取与配置教程）
+# 在 Veil 发信
 
-本项目支持通过 Resend 提供的 API 进行发件（发件箱）。本文档介绍从申请密钥、绑定域名到在 Cloudflare Workers 中配置的完整流程。
+Veil 管理密钥用于调用自己的 Worker。部署方只需要在 Worker 中配置一次 Resend 发件凭据，脚本无需接触它。
 
-> 代码读取的环境变量优先级：`RESEND_API_KEY` > `RESEND_TOKEN` > `RESEND`。推荐使用 `RESEND_API_KEY`。
+1. 在 Resend 验证发件域名，并创建具有相应发送或管理权限的密钥。发件地址必须属于已验证域名。
+2. 在 Worker 的 Secrets 中设置 `RESEND_API_KEY`，并确保 `MAIL_DOMAIN` 含要使用的域名。支持三种格式：
+   - 一个密钥：直接输入单一值。
+   - 多个域名：`example.com=KEY_A,mail.example.net=KEY_B`。
+   - JSON 映射：`{"example.com":"KEY_A","mail.example.net":"KEY_B"}`。
+3. 在网页选择当前用户已绑定的地址，点击「发送」。普通用户需有发件权限。独立邮箱登录只收件。
+4. 脚本可用 `mail.send({from, to, subject, text})`。若需要 HTML 与纯文本两种格式，分别传 html、text。
 
-## 1. 在 Resend 绑定并验证发信域名
+`POST /api/send/batch` 先验证全部发件地址的归属，再按服务密钥分组。每组读取 [Resend 批量回执](https://resend.com/docs/api-reference/emails/send-batch-emails)，按原输入顺序返回。HTTP 207 代表部分组未获得回执，应逐项核对，不能整批盲目重发。供应商接受请求不等于对方已收到邮件。
 
-- 登录 Resend 后台，进入 Domains，点击 Add Domain。
-- 按向导添加你的发件域名，并在 DNS 处添加相应记录，待验证通过。
-
-完成后，确保域名状态为 Verified。发件地址必须使用该已验证域名，例如：`no-reply@yourdomain.com`。
-
-## 2. 创建 Resend API Key
-
-- 进入 Resend → API Keys，点击 Create API Key。
-- 建议选择可读写权限（Emails: send/read/update），并妥善保存生成的 Key。
-
-## 3. 在 Cloudflare Workers 配置变量
-
-本项目运行在 Cloudflare Workers，需把密钥配置为 Secret，域名配置为普通变量。
-
-方式一：命令行（Wrangler）
-
-```bash
-# 设置 Resend 密钥（Secret）
-wrangler secret put RESEND_API_KEY
-# 或者使用下面同义变量（不推荐）：RESEND_TOKEN / RESEND 
-
-# 设置普通变量（可写入 wrangler.toml 的 [vars]）
-# 多域名用逗号/空格分隔
-# 例：MAIL_DOMAIN="iding.asia, example.com"
-```
-
-方式二：Dashboard（Git 集成部署常用）
-- 进入 Cloudflare Dashboard → Workers → 选中你的 Worker → Settings → Variables。
-- 在 Secrets 添加 `RESEND_API_KEY`。
-- 在 Variables 添加 `MAIL_DOMAIN`，值为你用于收取/发件的域名列表（需与 Resend 已验证域名一致）。
-
-## 4. 关联项目并部署
-
-```bash
-# 本地开发
-wrangler dev
-
-# 正式部署
-wrangler deploy
-```
-
-确保 `wrangler.toml` 已绑定 D1 数据库与静态资源（仓库已配置）。
-
-## 5. 前端使用发件功能（发件箱）
-
-- 在首页先生成或选择一个邮箱地址。
-- 点击“发邮件”，填写收件人、主题与内容，点击发送。
-- 后端会调用 Resend API 发出邮件，并在数据库记录，前端可在“发件箱”查看记录与详情。
-
-注意：
-- 发件地址为当前选中邮箱（形如 `xxx@你的域名`）。你的域名需在 Resend 已验证。
-- 若返回 `未配置 Resend API Key`，说明没有设置或没有以 Secret 形式提供 `RESEND_API_KEY`。
-
-## 6. 常见问题
-
-- 403/Unauthorized：域名未验证或 From 与已验证域名不一致。
-- 429/限流：短时间大量请求，稍后重试或开启队列。
-- 中文/HTML 内容：本项目会将 HTML 直接提交给 Resend，同时自动生成纯文本版本，提升兼容性。
-
-## 7. 相关后端接口
-
-- `POST /api/send` 发送单封邮件
-- `GET /api/sent?from=xxx@domain` 获取发件记录列表
-- `GET /api/sent/:id` 获取发件详情
-- `DELETE /api/sent/:id` 删除发件记录
-
-以上接口由 `src/apiHandlers.js` 与 `src/emailSender.js` 实现，调用 Resend REST API 完成发件/查询/取消等操作。
+本地记录用 `GET /api/sent?from=…` 和 `GET /api/sent/:id` 查询。需要向 Resend 查询、改期或取消，用 `/api/send/:id` 对应接口以及供应商 ID，见 [API 文档](api.md)。

@@ -65,63 +65,6 @@
         <span id="toastMsg">成功</span>
     </div>
 
-    <script type="module">
-        import { login, checkSession, getRedirectUrl } from '/js/auth.js';
-
-        const sessionProbe = new AbortController();
-        checkSession({ signal: sessionProbe.signal }).then((user) => {
-            if (user && !sessionProbe.signal.aborted) window.location.replace(getRedirectUrl(user));
-        }).catch((error) => {
-            if (!sessionProbe.signal.aborted) console.warn('Session check failed:', error);
-        });
-
-        requestAnimationFrame(() => {
-            import('/js/aurora.js').then(({ startAurora, initCard3D }) => {
-                startAurora();
-                initCard3D('loginCard');
-            }).catch((error) => console.warn('Login animation unavailable:', error));
-        });
-        // 登录表单处理
-        const form = document.getElementById('loginForm');
-        const usernameInput = document.getElementById('loginUsername');
-        const passwordInput = document.getElementById('loginPassword');
-        const errorMsg = document.getElementById('errorMsg');
-        const loginBtn = document.getElementById('loginBtn');
-        loginBtn.disabled = false;
-
-        form.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            if (loginBtn.disabled) return;
-
-            const username = usernameInput.value.trim();
-            const password = passwordInput.value;
-
-            if (!username || !password) {
-                showError('请输入用户名和密码');
-                return;
-            }
-
-            sessionProbe.abort();
-            errorMsg.textContent = '';
-            errorMsg.classList.remove('visible');
-            loginBtn.disabled = true;
-            loginBtn.innerHTML = '<i class="ph ph-spinner spinning"></i> <span>登录中...</span>';
-
-            const result = await login(username, password);
-
-            if (result.success) {
-                window.location.replace(getRedirectUrl(result.user));
-            } else {
-                showError(result.error);
-                loginBtn.disabled = false;
-                loginBtn.innerHTML = '<span>登录</span><i class="ph ph-arrow-right"></i>';
-            }
-        });
-
-        function showError(msg) {
-            errorMsg.textContent = msg;
-            errorMsg.classList.add('visible');
-        }
-    </script>
+    <script type="module" src="/js/login.js"></script>
 </body>
 </html>

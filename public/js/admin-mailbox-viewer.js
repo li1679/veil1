@@ -35,7 +35,7 @@ export function createMailboxViewerController({ state, deps, inbox }) {
     Object.assign(actions, {
         openMailboxViewer(address) { state.viewerMailbox = address; document.getElementById('mailboxViewerAddress').textContent = address; deps.openModal('mailboxViewerModal'); return loadMailboxViewer(); },
         closeMailboxViewer,
-        openViewerMailDetail(id) { closeMailboxViewer(); return actions.openMailDetail(id); },
+        openViewerMailDetail(id) { return actions.openMailDetail(id); },
         refreshMailboxViewer: loadMailboxViewer,
         copyViewerEmailCode(event, id) {
             event?.preventDefault(); event?.stopPropagation();
@@ -44,10 +44,9 @@ export function createMailboxViewerController({ state, deps, inbox }) {
             if (code) return deps.copyText(code);
             deps.showToast('未找到验证码');
         },
-        async deleteViewerEmailItem(event, id) {
+        deleteViewerEmailItem(event, id) {
             event?.preventDefault(); event?.stopPropagation();
-            try { await deps.emailAPI.delete(id); deps.showToast('已删除'); await loadMailboxViewer(); }
-            catch (error) { deps.showToast(error.message || '删除失败'); }
+            inbox.confirmDelete(id, loadMailboxViewer);
         },
     });
     return { loadMailboxViewer };

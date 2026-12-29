@@ -1,5 +1,6 @@
 import { renderCheckbox, renderSwitch } from './ui-controls.js';
 import { renderUiState } from './ui-state.js';
+import { syncRows } from './rows.js';
 
 export function renderUserTableView({ state, deps, canManageUsers, isLockedUser, updateUserBatchBar }) {
     const container = document.getElementById('userTableBody');
@@ -16,9 +17,9 @@ export function renderUserTableView({ state, deps, canManageUsers, isLockedUser,
         container.innerHTML = renderUiState({ icon: 'ph ph-users', title: '暂无用户', tone: 'empty', compact: true });
         return;
     }
-    container.innerHTML = state.users.map((user) => renderUserBlock(user, {
+    syncRows(container, state.users, user => user.id, user => renderUserBlock(user, {
         state, escapeHtml: deps.escapeHtml, formatDate: deps.formatDate, canManageUsers, isLockedUser
-    })).join('');
+    }));
     syncQuotaMeters(container);
 }
 
@@ -107,7 +108,7 @@ function renderQuota(meta) {
 
 function renderStatusSelect(user, meta) {
     return `
-        <select class="status-select ${user.status === 'Active' ? 'active' : 'inactive'}" data-action="change-user-status" data-user-id="${user.id}" ${meta.selectable ? '' : 'disabled'}>
+        <select class="status-select ${user.status === 'Active' ? 'active' : 'inactive'}" aria-label="账户状态" data-action="change-user-status" data-user-id="${user.id}" ${meta.selectable ? '' : 'disabled'}>
             <option value="Active" ${user.status === 'Active' ? 'selected' : ''}>活跃</option>
             <option value="Inactive" ${user.status !== 'Active' ? 'selected' : ''}>停用</option>
         </select>
@@ -123,7 +124,7 @@ function renderActionButtons(user, meta) {
 }
 
 function renderDetailsPanel(user, meta, ctx) {
-    if (meta.locked) return '';
+    if (meta.locked || !ctx.state.expandedUserIds.has(user.id)) return '';
     return `
         <div class="details-panel">
             <div class="panel-content">
@@ -155,7 +156,7 @@ function renderSubEmailItem(user, mail, meta, ctx) {
             <div class="subemail-main">
                 <i class="ph ph-envelope-simple icon-accent"></i>
                 <span class="mail-address-text">${safeAddress}</span>
-                <span class="mail-date-text">${ctx.formatDate(mail.created_at)}</span>
+                <span class="mail-date-text">${ctx.escapeHtml(ctx.formatDate(mail.created_at))}</span>
             </div>
             ${renderSubEmailActions(user, mail, safeAddress, meta)}
         </div>
@@ -175,6 +176,7 @@ function renderSubEmailActions(user, mail, safeAddress, meta) {
 function syncQuotaMeters(container) {
     if (typeof container.querySelectorAll !== 'function') return;
     container.querySelectorAll('.quota-fill[data-percent]').forEach((meter) => {
-        meter.style.width = `${meter.dataset.percent}%`;
+        const width = `${meter.dataset.percent}%`;
+        if (meter.style.width !== width) meter.style.width = width;
     });
 }

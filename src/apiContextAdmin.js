@@ -1,26 +1,25 @@
 export async function resolveAdminUserId(context) {
-  const payload = context.getJwtPayload();
-  let uid = Number(payload?.userId || 0);
-  if (uid) return uid;
-  if (!context.isStrictAdmin()) return 0;
+  const uid = Number(context.getJwtPayload()?.userId || 0);
+  if (uid || !context.isStrictAdmin()) return uid;
 
-  const adminName = String(context.adminName || context.options?.adminName || 'admin').trim().toLowerCase();
-  if (!adminName || adminName === '__root__') return 0;
-  try {
-    await ensureAdminUserRecord(context.db, adminName);
-    const { results } = await context.db.prepare('SELECT id FROM users WHERE username = ? LIMIT 1').bind(adminName).all();
-    uid = Number(results?.[0]?.id || 0);
-    return uid || 0;
-  } catch (_) {
-    return 0;
-  }
+  // Machine credentials act as the configured administrator. Do not rewrite
+  // this row on every request, or fall back to creating an unowned mailbox.
+  const name = context.adminName || 'admin';
+  const { results } = await context.db.prepare(
+    "SELECT id FROM users WHERE username = ? AND role = 'admin' LIMIT 1"
+  ).bind(name).all();
+  return results[0]?.id || ensureAdminUser(context.db, name);
 }
 
-async function ensureAdminUserRecord(db, adminName) {
-  await db.prepare(
-    "INSERT OR IGNORE INTO users (username, name, password_hash, role, can_send, mailbox_limit, status) VALUES (?, ?, NULL, 'admin', 1, 999999, 'Active')"
-  ).bind(adminName, adminName).run();
-  await db.prepare(
-    "UPDATE users SET name = COALESCE(NULLIF(TRIM(name), ''), username), role = 'admin', can_send = 1, mailbox_limit = 999999, status = 'Active' WHERE username = ?"
-  ).bind(adminName).run();
+export async function ensureAdminUser(db, name) {
+  const { results } = await db.prepare(`
+    INSERT INTO users (username, name, password_hash, role, can_send, mailbox_limit, status)
+    VALUES (?, ?, NULL, 'admin', 1, 999999, 'Active')
+    ON CONFLICT(username) DO UPDATE SET
+      name = COALESCE(NULLIF(TRIM(name), ''), username), role = 'admin',
+      can_send = 1, mailbox_limit = 999999, status = 'Active'
+    RETURNING id
+  `).bind(name, name).all();
+  if (!results[0]?.id) throw new Error('管理员账号初始化失败');
+  return results[0].id;
 }

@@ -1,13 +1,27 @@
 import { actions } from './page-actions.js';
+import { runExclusive } from './async-actions.js';
+
 export function registerMailboxEditors(args) {
     const ctx = { ...args, currentPwdEditId: null, currentRemarkEditId: null };
+    document.getElementById('passwordModal').addEventListener('modal:closed', () => {
+        ctx.currentPwdEditId = null;
+        resetPasswordModalFields();
+    });
     actions.openPwdModal = (id, address) => openPwdModal(ctx, id, address);
     actions.closePwdModal = () => closePwdModal(ctx);
     actions.copyOldPassword = (event) => copyOldPassword(ctx, event);
-    actions.savePassword = () => savePassword(ctx);
+    actions.savePassword = () => {
+        const password = document.getElementById('newPasswordInput').value;
+        const address = document.getElementById('pwdEditEmail').textContent;
+        if (!password || password === address) {
+            return ctx.deps.openIOSAlert('恢复默认密码？', '原密码将失效，邮箱地址本身将成为登录密码。', () => savePassword(ctx), '恢复默认');
+        }
+        if (password.length < 6 || password.length > 128) return ctx.deps.showToast('密码长度须为 6–128 位');
+        ctx.deps.openIOSAlert('更新登录密码？', '原密码将失效，后续登录须使用新密码。', () => savePassword(ctx), '更新密码');
+    };
     actions.openRemarkModal = (id, address) => openRemarkModal(ctx, id, address);
     actions.closeRemarkModal = () => closeRemarkModal(ctx);
-    actions.saveRemark = () => saveRemark(ctx);
+    actions.saveRemark = () => runExclusive('save-remark', () => saveRemark(ctx));
 }
 
 async function openPwdModal(ctx, id, address) {
@@ -46,7 +60,8 @@ async function savePassword(ctx) {
             password_changed: Boolean(password && password !== mailbox?.address),
         });
         ctx.deps.showToast(!password || password === mailbox?.address ? '已恢复默认密码' : '密码已修改');
-        ctx.loadAllMailboxes();
+        if (mailbox) mailbox.password_changed = Boolean(password && password !== mailbox.address);
+        ctx.renderAllMailboxes();
         closePwdModal(ctx);
     } catch (error) {
         ctx.deps.showToast(error.message || '保存失败');

@@ -1,34 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clearAllCache } from '../src/cacheHelper.js';
-import { REQUIRED_SCHEMA } from '../src/databaseSchema.js';
 import { handleEmailEvent } from '../src/workerEmail.js';
-import { createFakeD1 } from './helpers/fake-d1.mjs';
-
-function createEmailEventDb(insertedMessages) {
-  const db = createFakeD1([
-    { match: /^SELECT 1$/, all: () => [{ ok: 1 }] },
-    { match: /SELECT 1 FROM (mailboxes|messages|users|user_mailboxes|sent_emails) LIMIT 1/, all: () => [{ ok: 1 }] },
-    { match: /PRAGMA table_info\(([^)]+)\)/, all: ({ sql }) => tableInfoRows(sql) },
-    { match: /CREATE INDEX IF NOT EXISTS/, run: () => 1 },
-    { match: /SELECT id FROM mailboxes WHERE address = \? AND \(expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP\) LIMIT 1/, all: () => [{ id: 31 }] },
-    { match: /UPDATE mailboxes SET last_accessed_at = CURRENT_TIMESTAMP WHERE id = \?/, run: () => 1 },
-    {
-      match: /INSERT INTO messages \(mailbox_id, sender, to_addrs, subject, verification_code, preview, r2_bucket, r2_object_key\)/,
-      run: ({ params }) => {
-        insertedMessages.push(params);
-        return 1;
-      },
-    },
-  ]);
-  db.exec = async () => true;
-  return db;
-}
-
-function tableInfoRows(sql) {
-  const table = String(sql).match(/PRAGMA table_info\(([^)]+)\)/)?.[1] || '';
-  return (REQUIRED_SCHEMA[table] || []).map((name) => ({ name }));
-}
+import { createSqliteD1 } from './helpers/sqlite-d1.mjs';
 
 function createEmailMessage(rejects) {
   return {
@@ -43,11 +16,11 @@ function createEmailMessage(rejects) {
   };
 }
 
-test('email event keeps receiving when raw EML archive storage is unavailable', async () => {
-  clearAllCache();
-  const insertedMessages = [];
+test('email event keeps receiving when raw EML archive storage is unavailable', async (t) => {
+  const { db, sqlite } = createSqliteD1();
+  t.after(() => sqlite.close());
+  sqlite.exec("INSERT INTO mailboxes(id,address,local_part,domain) VALUES (31,'box@example.com','box','example.com')");
   const rejects = [];
-  const db = createEmailEventDb(insertedMessages);
   const errorLogs = [];
   const originalError = console.error;
 
@@ -60,13 +33,15 @@ test('email event keeps receiving when raw EML archive storage is unavailable', 
 
   assert.deepEqual(rejects, []);
   assert.match(errorLogs.join('\n'), /Raw EML archive storage failed/);
-  assert.equal(insertedMessages.length, 1);
-  assert.equal(insertedMessages[0][0], 31);
-  assert.equal(insertedMessages[0][1], 'sender@example.net');
-  assert.equal(insertedMessages[0][2], 'box@example.com');
-  assert.equal(insertedMessages[0][3], 'Your login code is 654321');
-  assert.equal(insertedMessages[0][4], '654321');
-  assert.match(insertedMessages[0][5], /Use 654321 to sign in/);
-  assert.equal(insertedMessages[0][6], 'mail-eml');
-  assert.equal(insertedMessages[0][7], '');
+  const messages = sqlite.prepare('SELECT * FROM messages').all();
+  assert.equal(messages.length, 1);
+  const row = messages[0];
+  assert.equal(row.mailbox_id, 31);
+  assert.equal(row.sender, 'sender@example.net');
+  assert.equal(row.to_addrs, 'box@example.com');
+  assert.equal(row.subject, 'Your login code is 654321');
+  assert.equal(row.verification_code, '654321');
+  assert.match(row.preview, /Use 654321 to sign in/);
+  assert.equal(row.r2_bucket, 'mail-eml');
+  assert.equal(row.r2_object_key, '');
 });

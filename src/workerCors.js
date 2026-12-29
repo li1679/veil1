@@ -40,7 +40,7 @@ function buildCorsHeaders(request, corsConfig, preflight = false) {
   if (!allowOrigin) return null;
   const headers = new Headers();
   headers.set('Access-Control-Allow-Origin', allowOrigin);
-  headers.set('Access-Control-Expose-Headers', 'Content-Disposition, Content-Type');
+  headers.set('Access-Control-Expose-Headers', 'Content-Disposition, Content-Type, ETag, Retry-After');
   if (Boolean(corsConfig?.allowCredentials) && allowOrigin !== '*') {
     headers.set('Access-Control-Allow-Credentials', 'true');
   }
@@ -52,7 +52,7 @@ function buildCorsHeaders(request, corsConfig, preflight = false) {
 function addPreflightHeaders(headers, request, corsConfig) {
   const requestedHeaders = request.headers.get('Access-Control-Request-Headers');
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-  headers.set('Access-Control-Allow-Headers', requestedHeaders || 'Content-Type, Authorization, X-Admin-Token');
+  headers.set('Access-Control-Allow-Headers', requestedHeaders || 'Content-Type, Authorization, X-Admin-Token, X-API-Key, If-None-Match');
   headers.set('Access-Control-Max-Age', String(corsConfig?.maxAge ?? DEFAULT_CORS_MAX_AGE));
 }
 

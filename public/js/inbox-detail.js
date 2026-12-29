@@ -32,7 +32,7 @@ export async function openMailDetailById(id, emailAPI) {
         document.getElementById('mailDetailSubject').textContent = email.subject || '(无主题)';
         document.getElementById('mailDetailAvatar').textContent = String(from).charAt(0).toUpperCase();
         document.getElementById('mailDetailFrom').textContent = from;
-        document.getElementById('mailDetailTo').textContent = email.to_address || '';
+        document.getElementById('mailDetailTo').textContent = (email.to_address || '').replace(/^<(.+)>$/, '$1');
         document.getElementById('mailDetailTime').textContent = formatTime(email.received_at);
         renderMailDetailBody(body, email);
     } catch (error) {

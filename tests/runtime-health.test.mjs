@@ -8,6 +8,7 @@ function createCompleteEnv() {
     TEMP_MAIL_DB: { prepare() {} },
     MAIL_EML: { put() {} },
     ASSETS: { fetch() {} },
+    SECURITY_RATE_LIMITER: { idFromName() {}, get() {} },
     MAIL_DOMAIN: 'mail.example.com,alt.example.com',
     ADMIN_PASSWORD: 'admin-password',
     JWT_TOKEN: 'jwt-secret',

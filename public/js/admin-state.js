@@ -7,7 +7,6 @@ export function createAdminState() {
         allMailboxes: [],
         expandedUserIds: new Set(),
         usersPage: { page: 1, limit: 50, total: 0, totalPages: 1 },
-        userOptions: [],
         selectedUserIds: new Set(),
         selectedEmailIds: new Set(),
         selectedExpiry: '24h',

@@ -1,6 +1,7 @@
 ﻿import { handleApiRequest, handleEmailReceive } from './apiHandlers.js';
-import { timingSafeEqual } from './authentication.js';
+import { checkRootAdminOverride, isTokenMatch, readBearer, readRootToken } from './requestAuthTokens.js';
 import { registerAuthRoutes } from './authRoutes.js';
+import { getMailDomains } from './commonUtils.js';
 import { getDatabaseWithValidation } from './dbConnectionHelper.js';
 import { registerHealthRoutes } from './healthRoutes.js';
 import { renewSessionResponse } from './sessionRenewal.js';
@@ -102,7 +103,7 @@ export class Router {
    * @returns {Promise<Response>} HTTP响应
    */
   async handle(request, context) {
-    const url = new URL(request.url);
+    const url = context.url || new URL(request.url);
     const method = request.method.toUpperCase();
     const pathname = url.pathname;
 
@@ -185,16 +186,18 @@ async function handleReceiveRequest(context) {
 }
 
 function validateReceiveToken(request, env) {
+  const root = readRootToken(env);
+  if (checkRootAdminOverride(request, root)) return null;
   const receiveToken = String(env.RECEIVE_TOKEN || '').trim();
-  if (!isLocalRequest(request) && !receiveToken) {
+  if (!receiveToken && root) return new Response('Unauthorized', { status: 401 });
+  if (!receiveToken && !isLocalRequest(request)) {
     return new Response('缺少 RECEIVE_TOKEN 配置：生产环境必须设置 RECEIVE_TOKEN', { status: 500 });
   }
   if (!receiveToken) return null;
 
-  const auth = request.headers.get('Authorization') || '';
-  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const bearer = readBearer(request);
   const xToken = request.headers.get('X-Receive-Token') || '';
-  if (isReceiveTokenMatch(receiveToken, bearer) || isReceiveTokenMatch(receiveToken, xToken)) {
+  if (isTokenMatch(receiveToken, bearer) || isTokenMatch(receiveToken, xToken)) {
     return null;
   }
   return new Response('Unauthorized', { status: 401 });
@@ -210,13 +213,6 @@ function isLocalRequest(request) {
   return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '::1';
 }
 
-function isReceiveTokenMatch(expectedToken, actualToken) {
-  const encoder = new TextEncoder();
-  const expectedBytes = encoder.encode(expectedToken);
-  const actualBytes = encoder.encode(actualToken);
-  return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes);
-}
-
 /**
  * 委托API请求到原有的处理器
  * @param {object} context - 请求上下文
@@ -226,17 +222,14 @@ async function delegateApiRequest(context) {
   const { request, env, authPayload } = context;
   let DB;
   try {
-    DB = context.db || await getDatabaseWithValidation(env);
+    DB = context.skipDatabase ? null : context.db || await getDatabaseWithValidation(env);
   } catch (error) {
     console.error('API请求时数据库连接失败:', error.message);
     return new Response('数据库连接失败', { status: 500 });
   }
   
   // 支持多个域名：使用逗号/空格分隔
-  const MAIL_DOMAINS = (env.MAIL_DOMAIN || 'temp.example.com')
-    .split(/[,\s]+/)
-    .map(d => d.trim())
-    .filter(Boolean);
+  const MAIL_DOMAINS = getMailDomains(env);
     
   // RESEND配置支持多种格式：
   // 1. 单一API密钥：直接填写密钥

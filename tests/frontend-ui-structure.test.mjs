@@ -22,8 +22,17 @@ function listFiles(dir, suffix) {
 }
 
 function installSingleElementDocument(id) {
-  const element = { innerHTML: '', style: {}, classList: { add() {}, remove() {}, toggle() {} } };
-  globalThis.document = { getElementById: (target) => target === id ? element : null };
+  const element = {
+    innerHTML: '', children: [], firstElementChild: null,
+    insertBefore(row) { this.innerHTML = row.html; this.children.push(row); }
+  };
+  globalThis.document = {
+    getElementById: target => target === id ? element : null,
+    createElement(tag) {
+      assert.equal(tag, 'template');
+      return { set innerHTML(html) { this.content = { firstElementChild: { html, dataset: {} } }; } };
+    }
+  };
   return element;
 }
 
@@ -31,13 +40,14 @@ test('public css is split into focused partials behind the existing entrypoint',
   const styles = read('public/css/styles.css');
   const expected = [
     'tokens.css', 'base.css', 'auth.css', 'shell.css', 'controls.css',
-    'tables.css', 'modals.css', 'user-mailbox.css', 'responsive.css',
-    'visual-polish.css'
+    'tables.css', 'modals.css', 'user-mailbox.css', 'responsive.css'
   ];
   for (const file of expected) assert.match(styles, new RegExp(`@import ['"]\\./app/${file}['"];`));
 
   const partials = listFiles('public/css/app', '.css');
   assert.equal(partials.length, expected.length);
+  assert.match(read('public/login.html'), /href="\/css\/styles\.css"/);
+  assert.match(read('public/admin.html'), /href="\/css\/styles\.css"/);
   for (const file of partials) {
     const source = readFileSync(file, 'utf8');
     const relative = file.pathname.replace(/^.*\/veil1\//, '').replace(/\//g, '/');
@@ -55,11 +65,15 @@ test('static html keeps visual styling in css and does not load the fill icon fo
   }
 });
 
-test('mobile admin header centers compact brand inside the top bar', () => {
+test('admin has desktop navigation and mobile tabs; generation and history share the original grid', () => {
   const responsive = read('public/css/app/responsive.css');
-  assert.match(responsive, /@media \(max-width: 768px\)[\s\S]*\.mobile-header\s+\.brand-compact\s*\{[^}]*margin:\s*0\s*;/);
-  assert.match(responsive, /@media \(max-width: 768px\)[\s\S]*\.mobile-header\s+\.brand-compact\s*\{[^}]*padding-left:\s*0\s*;/);
-  assert.match(responsive, /@media \(max-width: 768px\)[\s\S]*\.mobile-header\s+\.brand-compact\s*\{[^}]*align-items:\s*center\s*;/);
+  const admin = read('public/admin.html');
+  const home = read('public/js/home-template.js');
+  assert.match(admin, /class="sidebar"[\s\S]*class="nav-menu"/);
+  assert.match(admin, /class="mobile-tab-bar"[\s\S]*class="tab-item active"/);
+  assert.match(responsive, /@media \(max-width: 768px\)[\s\S]*\.mobile-tab-bar\s*\{\s*display: flex/);
+  assert.match(responsive, /\.main-content\s*\{[^}]*safe-area-inset-bottom/);
+  assert.match(home, /class="dashboard-grid"[\s\S]*id="domainSelect"[\s\S]*id="historyListContainer"[\s\S]*id="inboxSection"/);
 });
 
 test('ui state renderer escapes content and exposes a consistent state block', async () => {
@@ -90,7 +104,7 @@ test('inbox renderer uses the shared empty and error state blocks', async () => 
   renderInboxList(container, []);
   assert.ok(container.classList.added.has('inbox-empty'));
   assert.match(container.innerHTML, /state-block state-empty/);
-  assert.match(container.innerHTML, /暂无新邮件/);
+  assert.match(container.innerHTML, /等待新邮件/);
 
   renderInboxError(container, '<加载失败>');
   assert.match(container.innerHTML, /state-block state-error/);
@@ -104,7 +118,7 @@ test('admin table renderers avoid fixed inline styles and expose control semanti
     state: {
       allMailboxes: [{ id: 1, address: 'box@example.com', created_by_username: 'admin', created_at: '2026-05-01', is_login_allowed: true }],
       selectedEmailIds: new Set([1]),
-      expandedEmailDetails: new Set(),
+      expandedEmailDetails: new Set([1]),
     },
     deps: { escapeHtml: (value) => String(value), formatDate: () => '今天' },
     updateEmailBatchBar() {},
@@ -113,11 +127,13 @@ test('admin table renderers avoid fixed inline styles and expose control semanti
   assert.match(mailboxBody.innerHTML, /role="checkbox"/);
   assert.match(mailboxBody.innerHTML, /aria-checked="true"/);
   assert.match(mailboxBody.innerHTML, /role="switch"/);
+  assert.match(mailboxBody.innerHTML, /data-action="open-mailbox-viewer"/);
+  assert.match(mailboxBody.innerHTML, /aria-expanded="true"/);
 
   const { renderUserTableView } = await import('../public/js/admin-user-table.js');
   const userBody = installSingleElementDocument('userTableBody');
   renderUserTableView({
-    state: { users: [{ id: 2, username: 'alice', name: 'Alice', role: 'User', status: 'Active', quota: 10, can_send: true, mailboxes: [] }], selectedUserIds: new Set([2]) },
+    state: { users: [{ id: 2, username: 'alice', name: 'Alice', role: 'User', status: 'Active', quota: 10, can_send: true, mailboxes: [] }], selectedUserIds: new Set([2]), expandedUserIds: new Set([2]) },
     deps: { escapeHtml: (value) => String(value), formatDate: () => '今天' },
     canManageUsers: () => true,
     isLockedUser: () => false,
@@ -127,4 +143,6 @@ test('admin table renderers avoid fixed inline styles and expose control semanti
   assert.match(userBody.innerHTML, /role="checkbox"/);
   assert.match(userBody.innerHTML, /aria-checked="true"/);
   assert.match(userBody.innerHTML, /role="switch"/);
+  assert.match(userBody.innerHTML, /aria-expanded="true" data-action="toggle-expand"/);
+  assert.match(userBody.innerHTML, /data-action="open-edit-user"/);
 });

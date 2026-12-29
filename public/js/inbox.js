@@ -1,103 +1,245 @@
 import { actions } from './page-actions.js';
-import { showToast, copyText, extractCode } from './common.js';
-import { closeMailDetailModal, openMailDetailById } from './inbox-detail.js';
-import { getEmailPreviewText, renderInboxError, renderInboxList } from './inbox-renderer.js';
+import { showToast } from './common-toast.js';
+import { copyText } from './common-clipboard.js';
+import { closeModal, openIOSAlert } from './common-modal.js';
+import { codeFor, renderInboxError, renderInboxList } from './inbox-renderer.js';
 
-const POLL_INTERVAL = 5000;
-const MAX_IDLE_INTERVAL = 30000;
+// Spend more of the polling budget just after an address is chosen or copied.
+const INTERVALS = [2000, 7000, 16000, 30000];
+const container = () => document.getElementById('inboxContainer');
 
-export function createInboxController({ emailAPI, getActiveEmail, onEmails }) {
-    let emails = [];
-    let signature = null;
-    let displayedAddress = null;
-    let timer = null;
-    let pending = null;
-    let generation = 0;
-    let running = false;
-    let delay = POLL_INTERVAL;
-    const deleting = new Set();
+export function createInboxController(options) {
+    const inbox = new Inbox(options);
+    document.addEventListener('visibilitychange', () => {
+        if (!inbox.active) return;
+        if (document.hidden) {
+            inbox.cancelFetch();
+            setStatus('页面隐藏，已暂停刷新');
+        } else void inbox.loadInbox(true);
+    });
+    window.addEventListener('pagehide', () => inbox.stopInboxPoll());
+    window.addEventListener('pageshow', event => {
+        if (event.persisted && options.getActiveEmail() && !document.querySelector('#view-home:not(.active)')) {
+            inbox.startInboxPoll();
+        }
+    });
+    Object.assign(actions, {
+        openMailDetail: id => inbox.openDetail(id),
+        closeMailDetail: () => closeModal('mailDetailModal'),
+        refreshInbox: () => inbox.refresh(),
+    });
+    return inbox;
+}
 
-    function setStatus(message, tone = '') {
-        const status = document.getElementById('inboxStatus');
-        if (status) { status.textContent = message; status.dataset.tone = tone; }
-        document.getElementById('inboxContainer')?.setAttribute('aria-busy', String(tone === 'loading'));
-        document.querySelectorAll('[data-command-click="refreshInbox"]').forEach((button) => { button.disabled = tone === 'loading'; });
+class Inbox {
+    emails = [];
+    deleting = new Set();
+    active = false;
+    dueAt = 0;
+    idle = 0;
+    failures = 0;
+    retryAt = 0;
+    rateLimitUntil = 0;
+    lastPriority = 0;
+    detailRequest = 0;
+
+    constructor({ emailAPI, getActiveEmail, onEmails }) {
+        this.api = emailAPI;
+        this.getAddress = getActiveEmail;
+        this.onEmails = onEmails;
     }
-    function renderInbox(next) {
-        const normalized = Array.isArray(next) ? next : [];
-        const nextSignature = JSON.stringify(normalized);
-        if (signature === nextSignature) return false;
-        emails = normalized; signature = nextSignature;
-        const container = document.getElementById('inboxContainer');
-        if (container) renderInboxList(container, emails);
-        return true;
+
+    renderInbox(next, { etag = null, provisional = false } = {}) {
+        this.emails = next;
+        this.etag = etag;
+        const address = this.getAddress();
+        renderInboxList(container(), next);
+        const count = document.getElementById('emailCount');
+        if (count) count.textContent = `最近 ${next.length} 封`;
+        if (address && !provisional) this.onEmails?.(next, address, next.length);
     }
-    function clearTimer() { clearTimeout(timer); timer = null; }
-    function schedule() { clearTimer(); if (running && !document.hidden && getActiveEmail()) timer = setTimeout(() => void loadInbox(), delay); }
-    function loadInbox() {
-        const address = getActiveEmail();
-        if (!address || document.hidden) return Promise.resolve(false);
-        if (pending?.address === address) return pending.promise;
-        pending?.controller.abort(); clearTimer();
-        const epoch = generation;
-        const controller = new AbortController();
-        setStatus('刷新中…', 'loading');
-        const promise = (async () => {
-            try {
-                const response = await emailAPI.getEmails(address, { signal: controller.signal });
-                if (epoch !== generation || address !== getActiveEmail()) return false;
-                const changed = renderInbox(response.emails || []);
-                displayedAddress = address;
-                delay = changed ? POLL_INTERVAL : Math.min(delay + POLL_INTERVAL, MAX_IDLE_INTERVAL);
-                onEmails?.(emails, address, emails.length);
-                const count = document.getElementById('emailCount');
-                if (count) count.textContent = `最近 ${emails.length} 封`;
-                setStatus(`已更新 · ${delay / 1000} 秒后刷新`);
-                return true;
-            } catch (error) {
-                if (error.name === 'AbortError' || epoch !== generation || address !== getActiveEmail()) return false;
-                delay = Math.max(Math.min(delay * 2, 60000), (error.retryAfter || 0) * 1000);
-                if (error.status === 401 || error.status === 403) running = false;
-                setStatus(error.message || '连接失败，稍后重试', 'error');
-                if (!emails.length) renderInboxError(document.getElementById('inboxContainer'), error.message || '加载失败');
-                return false;
-            } finally {
-                if (pending?.controller === controller) { pending = null; if (epoch === generation) schedule(); }
+
+    clearTimer() {
+        clearTimeout(this.timer);
+        this.dueAt = 0;
+    }
+
+    cancelFetch() {
+        this.clearTimer();
+        this.pending?.controller.abort();
+        this.pending = null;
+        setBusy(false);
+    }
+
+    schedule(wait) {
+        this.clearTimer();
+        if (!this.active || document.hidden || !this.getAddress()) return;
+        const delay = Math.max(wait, this.retryAt - Date.now(), this.rateLimitUntil - Date.now());
+        this.dueAt = Date.now() + delay;
+        this.timer = setTimeout(() => void this.loadInbox(), delay);
+    }
+
+    prioritize() {
+        if (!this.active || this.pending || this.failures || Date.now() - this.lastPriority < 30000) return;
+        this.lastPriority = Date.now();
+        this.idle = 0;
+        if (this.dueAt > Date.now() + INTERVALS[0]) this.schedule(INTERVALS[0]);
+    }
+
+    receive(response, initial) {
+        const oldId = this.emails[0]?.id ?? 0;
+        if (!response.unchanged) this.renderInbox(response.emails, { etag: response.etag });
+        const arrived = !response.unchanged && this.emails[0]?.id > oldId;
+        this.idle = initial || arrived ? 0 : Math.min(this.idle + 1, INTERVALS.length - 1);
+        this.failures = this.retryAt = 0;
+        setStatus(`已更新 · ${INTERVALS[this.idle] / 1000} 秒后刷新`);
+    }
+
+    handleError(error) {
+        if (error.status === 401 || error.status === 403) {
+            this.stopInboxPoll();
+            this.emails = [];
+            this.etag = null;
+            renderInboxError(container(), error.message);
+            setStatus('访问已失效，请重新登录', 'error');
+            return;
+        }
+        this.failures++;
+        this.rateLimitUntil = Date.now() + (error.retryAfter || 0) * 1000;
+        this.retryAt = Date.now() + Math.min(5000 * 2 ** this.failures, 60000);
+        setStatus(error.message || '连接失败，稍后重试', 'error');
+        if (!this.emails.length) {
+            this.etag = null;
+            renderInboxError(container(), error.message || '加载失败');
+        }
+    }
+
+    async fetchInbox(task) {
+        try {
+            const headers = this.etag ? { 'If-None-Match': this.etag } : {};
+            const result = await this.api.getEmails(task.address, { signal: task.controller.signal, headers });
+            if (this.pending !== task || task.address !== this.getAddress()) return false;
+            this.receive(result, task.initial);
+            return true;
+        } catch (error) {
+            if (this.pending !== task || error.name === 'AbortError') return false;
+            this.handleError(error);
+            return false;
+        } finally {
+            if (this.pending === task) {
+                this.pending = null;
+                setBusy(false);
+                this.schedule(this.failures ? 0 : INTERVALS[this.idle]);
             }
-        })();
-        pending = { address, controller, promise };
-        return promise;
+        }
     }
-    function stopInboxPoll() { running = false; generation += 1; clearTimer(); pending?.controller.abort(); pending = null; setStatus(getActiveEmail() ? '已暂停' : '选择邮箱后开始收件'); }
-    function startInboxPoll() { stopInboxPoll(); running = true; delay = POLL_INTERVAL; if (displayedAddress !== getActiveEmail()) { signature = null; renderInbox([]); } if (!document.hidden) void loadInbox(); }
-    function getInboxEmailById(id) { return emails.find((item) => String(item.id) === String(id)); }
-    function getEmailVerificationCode(email) { return email?.verification_code || extractCode(`${email?.subject || ''} ${getEmailPreviewText(email)}`); }
-    async function copyEmailCode(event, id) { event?.preventDefault(); event?.stopPropagation(); const code = getEmailVerificationCode(getInboxEmailById(id)); if (!code) return showToast('未找到验证码'); await copyText(String(code)); }
-    async function deleteEmailItem(event, id) {
-        event?.preventDefault(); event?.stopPropagation(); if (deleting.has(id)) return; deleting.add(id);
-        try { await emailAPI.delete(id); generation += 1; pending?.controller.abort(); pending = null; signature = null; renderInbox(emails.filter((email) => String(email.id) !== String(id))); showToast('已删除'); await loadInbox(); }
-        catch (error) { showToast(error.message || '删除失败'); }
-        finally { deleting.delete(id); }
+
+    loadInbox(initial = false) {
+        if (!this.active || document.hidden || !this.getAddress()) return Promise.resolve(false);
+        if (this.pending) return this.pending.promise;
+        if (this.rateLimitUntil > Date.now() || (initial && this.retryAt > Date.now())) {
+            this.schedule(0);
+            setStatus('等待重试', 'error');
+            return Promise.resolve(false);
+        }
+        this.clearTimer();
+        setBusy(true);
+        setStatus('刷新中…', 'loading');
+        const task = { controller: new AbortController(), address: this.getAddress(), initial };
+        this.pending = task;
+        task.promise = this.fetchInbox(task);
+        return task.promise;
     }
-    async function openMailDetail(id) { const error = await openMailDetailById(id, emailAPI); if (error) showToast(error.message || '加载失败'); }
-    function bindInboxActions() {
-        const container = document.getElementById('inboxContainer');
-        if (!container || container.dataset.actionsBound) return;
-        container.dataset.actionsBound = 'true';
-        container.addEventListener('click', (event) => {
+
+    stopInboxPoll() {
+        this.active = false;
+        this.detailRequest++;
+        this.cancelFetch();
+        setStatus(this.getAddress() ? '已暂停' : '选择邮箱后开始收件');
+    }
+
+    startInboxPoll() {
+        this.stopInboxPoll();
+        this.active = true;
+        this.idle = 0;
+        if (this.address !== this.getAddress()) {
+            this.address = this.getAddress();
+            this.failures = this.retryAt = this.lastPriority = 0;
+            this.renderInbox([], { provisional: true });
+        }
+        if (!document.hidden) void this.loadInbox(true);
+    }
+
+    getCurrentEmails() { return this.emails; }
+    getInboxEmailById(id) { return this.emails.find(mail => String(mail.id) === String(id)); }
+    getEmailVerificationCode(mail) {
+        return mail ? codeFor(mail) : null;
+    }
+
+    copyCode(id) {
+        const code = this.getEmailVerificationCode(this.getInboxEmailById(id));
+        return code ? copyText(code) : showToast('未找到验证码');
+    }
+
+    confirmDelete(id, onDeleted) {
+        openIOSAlert('删除邮件？', '邮件及原件将永久删除，无法恢复。', () => this.deleteMail(id, onDeleted));
+    }
+
+    async deleteMail(id, onDeleted) {
+        if (this.deleting.has(id)) return;
+        const original = this.getAddress();
+        this.deleting.add(id);
+        try {
+            await this.api.delete(id);
+            showToast('已删除');
+            if (onDeleted) return await onDeleted();
+            if (original !== this.getAddress()) return;
+            this.cancelFetch();
+            this.renderInbox(this.emails.filter(mail => mail.id !== id), { provisional: true });
+            await this.loadInbox();
+        } finally { this.deleting.delete(id); }
+    }
+
+    async openDetail(id) {
+        const current = ++this.detailRequest;
+        try {
+            const { openMailDetailById } = await import('./inbox-detail.js');
+            if (current !== this.detailRequest) return;
+            const error = await openMailDetailById(id, this.api);
+            if (error) showToast(error.message || '加载失败');
+        } catch (error) { showToast(error.message || '加载失败'); }
+    }
+
+    bindInboxActions() {
+        const list = container();
+        if (list.dataset.actionsBound) return;
+        list.dataset.actionsBound = 'true';
+        list.addEventListener('click', event => {
             const element = event.target.closest('[data-action]');
-            if (!element || !container.contains(element)) return;
+            if (!element || !list.contains(element)) return;
             const id = Number(element.dataset.id);
             if (!Number.isSafeInteger(id)) return;
-            if (element.dataset.action === 'open-mail-detail') void openMailDetail(id);
-            else if (element.dataset.action === 'copy-email-code') void copyEmailCode(event, id);
-            else if (element.dataset.action === 'delete-email-item') void deleteEmailItem(event, id);
+            if (element.dataset.action === 'open-mail-detail') void this.openDetail(id);
+            else if (element.dataset.action === 'copy-email-code') void this.copyCode(id);
+            else if (element.dataset.action === 'delete-email-item') this.confirmDelete(id);
         });
     }
-    async function refreshInbox() { delay = POLL_INTERVAL; if (await loadInbox()) showToast('已刷新'); }
-    document.addEventListener('visibilitychange', () => { if (!running) return; if (document.hidden) { generation += 1; clearTimer(); pending?.controller.abort(); pending = null; setStatus('页面隐藏，已暂停刷新'); } else { delay = POLL_INTERVAL; void loadInbox(); } });
-    window.addEventListener('pagehide', stopInboxPoll);
-    window.addEventListener('pageshow', (event) => { if (event.persisted && getActiveEmail()) startInboxPoll(); });
-    Object.assign(actions, { openMailDetail, closeMailDetail: closeMailDetailModal, copyEmailCode, deleteEmailItem, refreshInbox });
-    return { renderInbox, loadInbox, bindInboxActions, startInboxPoll, stopInboxPoll, getInboxEmailById, getEmailVerificationCode, getCurrentEmails: () => emails };
+
+    async refresh() {
+        if (await this.loadInbox()) showToast('已刷新');
+    }
+}
+
+function setStatus(message, tone = '') {
+    const status = document.getElementById('inboxStatus');
+    status.textContent = message;
+    status.dataset.tone = tone;
+}
+
+function setBusy(busy) {
+    container()?.setAttribute('aria-busy', String(busy));
+    for (const button of document.querySelectorAll('[data-command-click="refreshInbox"]')) {
+        button.disabled = busy;
+        button.querySelector('i')?.classList.toggle('spinning', busy);
+    }
 }

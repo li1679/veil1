@@ -1,4 +1,5 @@
 import { generateRandomId } from '../commonUtils.js';
+import { drawAddresses, insertMailboxes } from '../mailboxCreation.js';
 import { readInteger, RequestValidationError } from '../requestValidation.js';
 import { MAILBOX_LOCAL_PATTERN } from './mailboxUtils.js';
 
@@ -6,30 +7,32 @@ export async function handlePublicBatchCreateEmails(ctx, body) {
   try {
     const payload = body ?? await ctx.readJsonBody();
     const request = buildBatchCreateRequest(ctx, payload);
-    const emails = await createPublicEmails(ctx, request);
-    const { invalidateSystemStatCache } = await import('../cacheHelper.js');
-    invalidateSystemStatCache(ctx.db, 'total_mailboxes');
+    const userId = ctx.isStrictAdmin() ? await ctx.resolveAdminUserId() : null;
+    const emails = await createPublicEmails(ctx.db, request, userId);
     return Response.json({ emails });
-  } catch (e) {
-    return Response.json({ error: String(e?.message || e) }, { status: 400 });
+  } catch (error) {
+    if (error instanceof RequestValidationError) {
+      return Response.json({ error: error.message }, { status: 400 });
+    }
+    console.error('批量创建邮箱失败:', error);
+    return Response.json({ error: '创建邮箱失败' }, { status: 500 });
   }
 }
 
 function buildBatchCreateRequest(ctx, payload) {
   const count = readInteger(payload.count, { name: 'count', min: 1, max: 20, defaultValue: 1 });
   const expiryDays = readInteger(payload.expiryDays, { name: 'expiryDays', min: 1, max: 30, defaultValue: 7 });
-  const domain = choosePublicDomain(ctx.availableDomains, payload?.domain);
+  const domain = choosePublicDomain(ctx.availableDomains, payload.domain);
   const basePrefix = readValidPrefix(payload.prefix);
   if (count > 1 && basePrefix.length > 58) throw new RequestValidationError('批量创建时邮箱前缀最多58位');
   return {
-    count,
-    domain,
-    basePrefix,
-    expiresAt: ctx.formatD1Timestamp(Date.now() + expiryDays * 24 * 60 * 60 * 1000)
+    count, domain, basePrefix,
+    expiresAt: ctx.formatD1Timestamp(Date.now() + expiryDays * 86400000)
   };
 }
 
 function choosePublicDomain(domains, preferredDomain) {
+  if (!domains.length) throw new RequestValidationError('未配置邮箱域名');
   if (preferredDomain === undefined) return domains[0];
   if (typeof preferredDomain !== 'string') throw new RequestValidationError('邮箱域名必须为字符串');
   const normalized = preferredDomain.trim().toLowerCase();
@@ -45,47 +48,24 @@ function readValidPrefix(prefix) {
   return requested;
 }
 
-async function createPublicEmails(ctx, request) {
-  const emails = [];
-  for (let index = 0; index < request.count; index++) {
-    emails.push(await createOnePublicEmail(ctx, request));
-  }
-  return emails;
-}
-
-async function createOnePublicEmail(ctx, request) {
-  let lastError = null;
+async function createPublicEmails(db, { count, domain, basePrefix, expiresAt }, userId) {
+  const fixed = count === 1 && !!basePrefix;
+  const next = () => {
+    const suffix = fixed ? '' : generateRandomId(basePrefix ? 6 : 12);
+    return `${basePrefix}${suffix}@${domain}`;
+  };
   for (let attempt = 0; attempt < 20; attempt++) {
-    const local = buildLocalPart(request);
-    const address = `${local}@${request.domain}`.toLowerCase();
+    const addresses = drawAddresses(count, next);
+    if (addresses.length < count) break;
     try {
-      return await insertPublicMailbox(ctx, address, local, request);
-    } catch (e) {
-      lastError = e;
-      if (String(e?.message || e).toLowerCase().match(/unique|constraint/)) continue;
-      throw e;
+      const { rows } = await insertMailboxes(db, addresses, { userId, expiresAt, requireAll: true });
+      if (!rows.length) throw new RequestValidationError('邮箱配额不足');
+      return rows.map(row => ({ address: row.address, expiresAt, createdAt: row.created_at }));
+    } catch (error) {
+      // The whole INSERT was rolled back; never retry an ambiguous write.
+      if (!/UNIQUE constraint failed: mailboxes\.address/i.test(error.message)) throw error;
+      if (fixed) throw new RequestValidationError('邮箱地址已存在');
     }
   }
-  throw new Error(String(lastError?.message || '创建邮箱失败'));
-}
-
-function buildLocalPart(request) {
-  if (request.basePrefix) {
-    return request.count === 1 ? request.basePrefix : `${request.basePrefix}${generateRandomId(6)}`;
-  }
-  return generateRandomId(12);
-}
-
-async function insertPublicMailbox(ctx, address, local, request) {
-  await ctx.db.prepare(
-    'INSERT INTO mailboxes (address, local_part, domain, password_hash, created_by_user_id, last_accessed_at, expires_at, can_login) VALUES (?, ?, ?, NULL, NULL, CURRENT_TIMESTAMP, ?, 0)'
-  ).bind(address, local, request.domain, request.expiresAt).run();
-  const { results } = await ctx.db.prepare('SELECT id, created_at FROM mailboxes WHERE address = ? LIMIT 1')
-    .bind(address).all();
-  const row = results?.[0] || {};
-  if (row?.id) {
-    const { updateMailboxIdCache } = await import('../cacheHelper.js');
-    updateMailboxIdCache(ctx.db, address, row.id);
-  }
-  return { address, expiresAt: request.expiresAt, createdAt: row?.created_at || null };
+  throw new RequestValidationError('无法生成足够的可用邮箱，请更换前缀');
 }

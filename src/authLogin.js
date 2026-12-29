@@ -1,9 +1,10 @@
 import { createJwt, buildSessionCookie, verifyMailboxLogin, verifyPassword, timingSafeEqual } from './authentication.js';
 import { getDatabaseWithValidation } from './dbConnectionHelper.js';
 import { extractTurnstileToken, verifyTurnstileToken, getClientIP } from './turnstile.js';
-import { requireJsonObject } from './requestValidation.js';
+import { requireJsonObject, RequestValidationError } from './requestValidation.js';
+import { ensureAdminUser } from './apiContextAdmin.js';
 
-const ADMIN_LOGIN_LIMIT = 9999;
+const ADMIN_LOGIN_LIMIT = 999999;
 const DEFAULT_USER_MAILBOX_LIMIT = 10;
 const MAILBOX_ROLE_LIMIT = 1;
 const EMAIL_ADDRESS_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -27,8 +28,10 @@ export async function handleLogin(context) {
       DB: database,
       requestUrl: request.url
     });
-  } catch (_) {
-    return new Response('Bad Request', { status: 400 });
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof RequestValidationError) return new Response('Bad Request', { status: 400 });
+    console.error('登录处理失败', error.message);
+    return new Response('登录暂时不可用，请稍后重试', { status: 503 });
   }
 }
 
@@ -47,7 +50,8 @@ async function verifyConfiguredTurnstile(request, env) {
   const ip = getClientIP(request);
   const verification = await verifyTurnstileToken(secret, token, ip);
   if (!verification.success) {
-    return new Response(verification.error || '人机验证失败', { status: 403 });
+    const headers = env.TURNSTILE_SITE_KEY ? { 'X-Turnstile-Site-Key': env.TURNSTILE_SITE_KEY } : undefined;
+    return new Response(verification.error || '人机验证失败', { status: 403, headers });
   }
   return null;
 }
@@ -125,23 +129,6 @@ function isAdminPasswordMatch(credentials, config) {
     config.adminPassword &&
     passwordBytes.length === adminPasswordBytes.length &&
     timingSafeEqual(passwordBytes, adminPasswordBytes);
-}
-
-async function ensureAdminUser(DB, adminName) {
-  try {
-    const { results } = await DB.prepare(`
-      INSERT INTO users (username, name, password_hash, role, can_send, mailbox_limit, status)
-      VALUES (?, ?, NULL, 'admin', 1, 999999, 'Active')
-      ON CONFLICT(username) DO UPDATE SET
-        name = COALESCE(NULLIF(TRIM(name), ''), username), role = 'admin',
-        can_send = 1, mailbox_limit = 999999, status = 'Active'
-      RETURNING id
-    `).bind(adminName, adminName).all();
-    return Number(results?.[0]?.id || 0);
-  } catch (error) {
-    console.error('管理员账号初始化失败:', error.message);
-    return 0;
-  }
 }
 
 async function tryAuthenticateUser({ credentials, config, DB, requestUrl }) {

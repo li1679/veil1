@@ -1,7 +1,6 @@
 import { deleteMailboxByAddress, normalizeId, request } from './api-core.js';
 import { mapAdminMailbox, normalizeMailboxResponse } from './api-mappers.js';
 import { adminMailboxCache } from './api-state.js';
-import { runBatch } from './async-actions.js';
 
 export const adminMailboxAPI = {
     async getAllMailboxes(params = {}, requestOptions = {}) {
@@ -42,8 +41,8 @@ export const adminMailboxAPI = {
         });
     },
 
-    async batchDelete(ids, options = {}) {
-        return runBatch(ids, (id) => adminMailboxAPI.delete(id), options);
+    async batchDelete(ids) {
+        return request('/api/mailboxes/batch-delete', { method: 'POST', body: JSON.stringify({ ids }) });
     },
 };
 
@@ -52,6 +51,8 @@ function buildMailboxQuery(params) {
     if (params.domain) queryParams.set('domain', params.domain);
     if (params.search) queryParams.set('q', params.search);
     if (params.created_by) queryParams.set('created_by', params.created_by);
+    if (params.creator) queryParams.set('creator', params.creator);
+    if (params.can_login) queryParams.set('can_login', params.can_login);
     const limit = params.limit ? Number(params.limit) : null;
     const page = params.page ? Number(params.page) : null;
     const rawOffset = Number(params.offset);

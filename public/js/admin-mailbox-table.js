@@ -1,15 +1,23 @@
 import { renderCheckbox, renderSwitch } from './ui-controls.js';
 import { renderUiState } from './ui-state.js';
+import { syncRows } from './rows.js';
 
 export function renderAllMailboxesView({ state, deps, updateEmailBatchBar }) {
     const container = document.getElementById('emailListBody');
     if (!container) return;
     updateEmailBatchBar();
+    const all = document.getElementById('selectAllEmailsCheckbox');
+    if (all) {
+        const count = state.selectedEmailIds.size;
+        const checked = count > 0 && count === state.allMailboxes.length;
+        all.classList.toggle('checked', checked);
+        all.setAttribute('aria-checked', count && !checked ? 'mixed' : String(checked));
+    }
     if (state.allMailboxes.length === 0) {
         container.innerHTML = renderUiState({ icon: 'ph ph-tray', title: '无匹配邮箱', tone: 'empty', compact: true });
         return;
     }
-    container.innerHTML = state.allMailboxes.map((item) => renderMailboxRow(item, state, deps)).join('');
+    syncRows(container, state.allMailboxes, item => item.id, item => renderMailboxRow(item, state, deps));
 }
 
 function renderMailboxRow(item, state, deps) {
@@ -22,7 +30,7 @@ function renderMailboxRow(item, state, deps) {
             ${renderRemarkCell(item, meta)}
             ${renderPasswordCell(item, meta)}
             ${renderLoginCell(item)}
-            <div class="cell-date e-detail-field">${deps.formatDate(item.created_at)}</div>
+            <div class="cell-date e-detail-field">${deps.escapeHtml(deps.formatDate(item.created_at))}</div>
             ${renderMailboxActions(item, meta)}
         </div>
     `;
@@ -46,7 +54,7 @@ function buildMailboxMeta(item, state, escapeHtml) {
 
 function renderRemarkCell(item, meta) {
     return `
-        <div class="col-remark e-detail-field" data-action="open-remark-modal" data-id="${item.id}" data-address="${meta.safeAddress}">
+        <div class="col-remark e-detail-field" role="button" tabindex="0" aria-label="编辑 ${meta.safeAddress} 备注" data-action="open-remark-modal" data-id="${item.id}" data-address="${meta.safeAddress}">
             <i class="ph-bold ph-note-pencil table-icon-muted"></i>
             <span class="remark-text">${meta.remarkHtml}</span>
         </div>
@@ -55,7 +63,7 @@ function renderRemarkCell(item, meta) {
 
 function renderPasswordCell(item, meta) {
     return `
-        <div class="col-pass e-detail-field" data-action="open-pwd-modal" data-id="${item.id}" data-address="${meta.safeAddress}">
+        <div class="col-pass e-detail-field" role="button" tabindex="0" aria-label="修改 ${meta.safeAddress} 登录密码" data-action="open-pwd-modal" data-id="${item.id}" data-address="${meta.safeAddress}">
             <div class="pass-dot ${meta.pwdClass}"></div>
             <span class="pass-state ${meta.pwdClass}">${meta.pwdText}</span>
             <i class="ph-bold ph-pencil-simple table-icon-tiny"></i>
@@ -80,7 +88,7 @@ function renderLoginCell(item) {
 function renderMailboxActions(item, meta) {
     return `
         <div class="col-actions">
-            <button class="icon-btn e-detail-toggle" type="button" title="${meta.isExpanded ? '收起详情' : '展开详情'}" aria-label="${meta.isExpanded ? '收起详情' : '展开详情'}" data-action="toggle-email-details" data-id="${item.id}">
+            <button class="icon-btn e-detail-toggle" type="button" aria-expanded="${meta.isExpanded}" title="${meta.isExpanded ? '收起详情' : '展开详情'}" aria-label="${meta.isExpanded ? '收起详情' : '展开详情'}" data-action="toggle-email-details" data-id="${item.id}">
                 <i class="ph-bold ph-caret-down"></i>
             </button>
             <button class="icon-btn" type="button" title="查看收件箱" aria-label="查看收件箱" data-action="open-mailbox-viewer" data-address="${meta.safeAddress}">

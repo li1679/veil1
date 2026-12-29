@@ -1,7 +1,7 @@
 const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { chromium } = require('C:/Users/HP/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const { chromium } = require('playwright');
 
 const projectRoot = process.cwd();
 const publicRoot = path.join(projectRoot, 'public');
@@ -64,7 +64,7 @@ function createServer() {
   let browser;
 
   try {
-    browser = await chromium.launch({ headless: true, executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe' });
+    browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage();
     await page.route('**/api/session', (route) => route.fulfill({
       status: 200,

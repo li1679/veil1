@@ -1,3 +1,4 @@
+import { readRootToken } from './requestAuthTokens.js';
 import {
   checkGuestOnlyPath,
   checkProtectedPathAuth,
@@ -132,11 +133,7 @@ export class AssetManager {
 function readAssetAuthConfig(env) {
   return {
     jwtSecret: env.JWT_TOKEN || env.JWT_SECRET || '',
-    rootAdminToken: env.ROOT_ADMIN_TOKEN ||
-      env.ROOT_TOKEN ||
-      env.ADMIN_API_TOKEN ||
-      env.ADMIN_TOKEN ||
-      ''
+    rootAdminToken: readRootToken(env)
   };
 }
 

@@ -1,39 +1,47 @@
-import {
-  createCleanupStats,
-  deleteMailboxRows,
-  isRuntimeExceeded,
-  loadExpiredMailboxIds,
-  readCleanupOptions
-} from './ttlCleanupHelpers.js';
+import { formatD1Timestamp } from './apiContextBody.js';
+import { deleteExpiredBatch, readCleanupOptions } from './ttlCleanupHelpers.js';
 import { drainR2DeleteQueue } from './r2DeleteQueue.js';
 
+// Bound subrequests even on a fast database, and interleave both queues so a
+// backlog of expired mailboxes cannot indefinitely starve object deletion.
+const MAX_ROUNDS = 100;
+
 export async function ttlCleanup(db, r2, options = {}) {
-  const startTime = Date.now();
+  const started = Date.now();
   const config = readCleanupOptions(options);
-  const stats = createCleanupStats();
+  const cutoff = formatD1Timestamp(started);
+  const deadline = started + config.maxRuntime;
+  const stats = { expiredMailboxes: 0, deletedMessages: 0, deletedR2Objects: 0, errors: [] };
+  let expiredPending = true;
+  let queuePending = true;
+  let queueFailed = false;
 
-  try {
-    const mailboxIds = await loadExpiredMailboxIds(db, config.mailboxBatchSize);
-    stats.expiredMailboxes = mailboxIds.length;
-    for (const mailboxId of mailboxIds) {
-      if (isRuntimeExceeded(startTime, config.maxRuntime)) {
-        stats.errors.push('Reached max runtime, stopping early');
-        break;
-      }
+  for (let i = 0; i < MAX_ROUNDS && Date.now() < deadline; i++) {
+    if (expiredPending) {
       try {
-        stats.deletedMessages += await deleteMailboxRows(db, mailboxId);
+        const batch = await deleteExpiredBatch(db, cutoff, config);
+        stats.expiredMailboxes += batch.deleted;
+        stats.deletedMessages += batch.removed;
+        expiredPending = batch.pending;
+        if (!queueFailed && batch.removed) queuePending = true;
       } catch (error) {
-        stats.errors.push(`Mailbox ${mailboxId}: ${error.message}`);
+        stats.errors.push(`Mailbox cleanup failed: ${error.message}`);
+        expiredPending = false;
       }
     }
-    while (!isRuntimeExceeded(startTime, config.maxRuntime)) {
-      const result = await drainR2DeleteQueue(db, r2, { limit: Math.max(1, Math.min(100, Math.floor(config.messageBatchSize))) });
-      stats.deletedR2Objects += result.deleted;
-      if (!result.pending) break;
+    if (queuePending && Date.now() < deadline) {
+      try {
+        const batch = await drainR2DeleteQueue(db, r2, { limit: Math.min(100, config.messageBatchSize) });
+        stats.deletedR2Objects += batch.deleted;
+        queuePending = batch.pending;
+      } catch (error) {
+        stats.errors.push(`R2 cleanup failed: ${error.message}`);
+        queueFailed = true;
+        queuePending = false;
+      }
     }
-  } catch (error) {
-    stats.errors.push(`Cleanup failed: ${error.message}`);
+    if (!expiredPending && !queuePending) return stats;
   }
-
+  stats.errors.push('Cleanup budget reached; pending rows will resume on the next run');
   return stats;
 }

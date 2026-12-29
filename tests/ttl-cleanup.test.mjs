@@ -1,76 +1,40 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { getCachedMailboxId, getCachedUserQuota } from '../src/cacheHelper.js';
 import { ttlCleanup } from '../src/ttlCleanup.js';
-import { createFakeD1 } from './helpers/fake-d1.mjs';
+import { createSqliteD1 } from './helpers/sqlite-d1.mjs';
 
-test('ttl cleanup deletes expired mailbox R2 objects and database rows', async () => {
-  const r2Deletes = [];
-  const rowDeletes = [];
-  const db = createFakeD1([
-    { match: /SELECT id FROM mailboxes WHERE expires_at IS NOT NULL/, all: () => [{ id: 10 }, { id: 20 }] },
-    {
-      match: /SELECT id, r2_object_key FROM messages WHERE mailbox_id = \? AND id > \?/,
-      all: ({ params }) => {
-        const [mailboxId, lastMessageId] = params;
-        if (lastMessageId !== 0) return [];
-        if (mailboxId === 10) return [{ id: 1, r2_object_key: 'a.eml' }, { id: 2, r2_object_key: 'b.eml' }];
-        if (mailboxId === 20) return [{ id: 3, r2_object_key: '' }, { id: 4, r2_object_key: 'c.eml' }];
-        return [];
-      },
-    },
-    {
-      match: /DELETE FROM messages WHERE mailbox_id = \?/,
-      run: ({ params }) => {
-        rowDeletes.push(['messages', params[0]]);
-        return params[0] === 10 ? 2 : 1;
-      },
-    },
-    { match: /DELETE FROM user_mailboxes WHERE mailbox_id = \?/, run: ({ params }) => rowDeletes.push(['user_mailboxes', params[0]]) && 0 },
-    { match: /DELETE FROM mailboxes WHERE id = \?/, run: ({ params }) => rowDeletes.push(['mailboxes', params[0]]) && 0 },
-  ]);
-  const r2 = { delete: async (keys) => r2Deletes.push(keys) };
+test('cleanup continues across bounded batches, expires only due addresses and retries queued originals', async (t) => {
+  const { db, sqlite } = createSqliteD1();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    INSERT INTO users(username) VALUES ('alice');
+    INSERT INTO mailboxes(address,local_part,domain,created_by_user_id,expires_at) VALUES
+      ('a@example.test','a','example.test',1,'2020-01-01'),
+      ('b@example.test','b','example.test',1,'2021-01-01'),
+      ('c@example.test','c','example.test',1,'2022-01-01'),
+      ('d@example.test','d','example.test',1,'2999-01-01'),
+      ('e@example.test','e','example.test',1,NULL);
+    INSERT INTO messages(mailbox_id,sender,subject,r2_object_key) VALUES
+      (1,'s','subject','a.eml'), (1,'s','subject','b.eml'), (1,'s','subject','c.eml'),
+      (2,'s','subject',''), (3,'s','subject','d.eml'), (4,'s','subject','keep.eml');
+  `);
+  assert.equal(await getCachedMailboxId(db, 'a@example.test'), 1);
+  assert.equal((await getCachedUserQuota(db, 1)).used, 5);
+  const options = { mailboxBatchSize: 2, messageBatchSize: 2 };
+  const first = await ttlCleanup(db, { delete: async () => { throw new Error('unavailable'); } }, options);
+  assert.deepEqual(first, {
+    expiredMailboxes: 3, deletedMessages: 5, deletedR2Objects: 0, errors: ['R2 cleanup failed: unavailable']
+  });
+  assert.deepEqual(sqlite.prepare('SELECT id FROM mailboxes ORDER BY id').all().map(row => row.id), [4, 5]);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM r2_delete_queue').get().n, 4);
+  assert.equal(await getCachedMailboxId(db, 'a@example.test'), null);
+  assert.equal((await getCachedUserQuota(db, 1)).used, 2);
 
-  const stats = await ttlCleanup(db, r2, { mailboxBatchSize: 5, messageBatchSize: 10, maxRuntimeMs: 10000 });
-
-  assert.deepEqual(stats, { expiredMailboxes: 2, deletedMessages: 3, deletedR2Objects: 3, errors: [] });
-  assert.deepEqual(r2Deletes, [['a.eml', 'b.eml'], ['c.eml']]);
-  assert.deepEqual(rowDeletes, [
-    ['messages', 10],
-    ['user_mailboxes', 10],
-    ['mailboxes', 10],
-    ['messages', 20],
-    ['user_mailboxes', 20],
-    ['mailboxes', 20],
-  ]);
-});
-
-test('ttl cleanup keeps database rows when R2 deletion fails', async () => {
-  let deleteRowsCalled = false;
-  const db = createFakeD1([
-    { match: /SELECT id FROM mailboxes WHERE expires_at IS NOT NULL/, all: () => [{ id: 10 }] },
-    {
-      match: /SELECT id, r2_object_key FROM messages WHERE mailbox_id = \? AND id > \?/,
-      all: ({ params }) => params[1] === 0 ? [{ id: 1, r2_object_key: 'bad.eml' }] : [],
-    },
-    {
-      match: /DELETE FROM messages WHERE mailbox_id = \?/,
-      run: () => {
-        deleteRowsCalled = true;
-        return 1;
-      },
-    },
-  ]);
-  const r2 = {
-    async delete(keys) {
-      if (Array.isArray(keys) || keys === 'bad.eml') throw new Error('r2 down');
-    },
-  };
-
-  const stats = await ttlCleanup(db, r2, { mailboxBatchSize: 5, messageBatchSize: 10, maxRuntimeMs: 10000 });
-
-  assert.equal(deleteRowsCalled, false);
-  assert.equal(stats.expiredMailboxes, 1);
-  assert.equal(stats.deletedMessages, 0);
-  assert.equal(stats.deletedR2Objects, 0);
-  assert.deepEqual(stats.errors, ['R2 delete failed: bad.eml']);
+  const removed = [];
+  const second = await ttlCleanup(db, { delete: async keys => removed.push(...keys) }, options);
+  assert.deepEqual(second, { expiredMailboxes: 0, deletedMessages: 0, deletedR2Objects: 4, errors: [] });
+  assert.deepEqual(removed.sort(), ['a.eml', 'b.eml', 'c.eml', 'd.eml']);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM r2_delete_queue').get().n, 0);
+  assert.equal(sqlite.prepare('SELECT r2_object_key FROM messages').get().r2_object_key, 'keep.eml');
 });

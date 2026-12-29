@@ -1,3 +1,5 @@
+import { selectApiKeyForDomain } from '../emailSender.js';
+
 export async function resolveSendActor(ctx) {
   const payload = ctx.getJwtPayload();
   const role = String(payload?.role || '');
@@ -46,4 +48,15 @@ export async function checkSendPermission(ctx) {
 
 export function requireResendApiKey(resendApiKey) {
   return resendApiKey ? null : new Response('未配置 Resend API Key', { status: 500 });
+}
+
+export async function resolveRemoteSend(ctx, id) {
+  const actor = await resolveSendActor(ctx);
+  if (actor.error) return actor.error;
+  const row = await getSentEmailRowByResendId(ctx, id);
+  if (!row) return new Response('未找到发件记录', { status: 404 });
+  const access = await ensureSentEmailRowAccess(actor.uid, row);
+  if (access) return access;
+  const key = selectApiKeyForDomain(row.from_addr, ctx.resendApiKey);
+  return requireResendApiKey(key) || { uid: actor.uid, key };
 }

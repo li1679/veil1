@@ -1,5 +1,5 @@
 import { handlePublicBatchCreateEmails } from './publicBatchCreate.js';
-import { handlePublicExtractCodes } from './publicCodeExtract.js';
+import { handlePublicExtractCodes, handlePublicCode } from './publicCodeExtract.js';
 
 export async function handlePublicApi(ctx, body) {
   const { path, request, availableDomains: domains } = ctx;
@@ -12,7 +12,8 @@ export async function handlePublicApi(ctx, body) {
       ok: true,
       service: 'veil',
       time: new Date().toISOString(),
-      capabilities: { domains: true, batchCreateEmails: true, extractCodes: true }
+      access: ctx.isStrictAdmin() ? 'admin' : 'public',
+      capabilities: { domains: true, batchCreateEmails: true, extractCodes: true, code: true }
     });
   }
   if (path === '/api/public/batch-create-emails' && request.method === 'POST') {
@@ -21,5 +22,6 @@ export async function handlePublicApi(ctx, body) {
   if (path === '/api/public/extract-codes' && request.method === 'POST') {
     return handlePublicExtractCodes(ctx, body);
   }
+  if (path === '/api/public/code' && request.method === 'GET') return handlePublicCode(ctx);
   return Response.json({ error: 'Not Found' }, { status: 404 });
 }

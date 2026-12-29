@@ -62,6 +62,7 @@ class FakeElement {
   }
 
   addEventListener() {}
+  dispatchEvent() { return true; }
 
   focus() {
     document.activeElement = this;
@@ -194,4 +195,5 @@ test('admin event listeners bind generated inbox item actions', async () => {
 test('admin boot passes inbox controller to event listeners', () => {
   const source = readFileSync(new URL('../public/js/admin.js', import.meta.url), 'utf8');
   assert.match(source, /initAdminEventListeners\(\{\s*logout,\s*inbox\s*\}\)/);
+  assert.match(readFileSync(new URL('../public/js/admin-events.js', import.meta.url), 'utf8'), /addEventListener\('click', logout\)/);
 });

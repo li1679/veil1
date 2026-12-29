@@ -8,13 +8,13 @@ export function createDomainSelector({ domainAPI, role }) {
     const listeners = new Set();
     const notify = () => listeners.forEach((listener) => listener());
     registerDomainSelectorActions({ state, notify });
-    async function loadDomains() {
+    async function loadDomains(initialDomains) {
         const select = document.getElementById('domainSelect');
         select.disabled = true;
         try {
-            const response = await domainAPI.getDomains();
-            if (!Array.isArray(response.domains) || !response.domains.length) throw new Error('尚未配置可用邮箱域名');
-            state.domains = response.domains;
+            const domains = initialDomains ?? (await domainAPI.getDomains()).domains;
+            if (!Array.isArray(domains) || !domains.length) throw new Error('尚未配置可用邮箱域名');
+            state.domains = domains;
             if (!state.domains.includes(state.selectedDomain)) state.selectedDomain = state.domains[0];
             select.innerHTML = state.domains.map((domain) => `<option value="${escapeHtml(domain)}">${escapeHtml(domain)}</option>`).join('');
             select.value = state.selectedDomain;
@@ -37,7 +37,7 @@ export function createDomainSelector({ domainAPI, role }) {
         getDomainForGeneration: () => state.randomDomainSuffix ? state.domains[Math.floor(Math.random() * state.domains.length)] : state.selectedDomain,
         getPrefixMode: () => state.prefixMode,
         getPrefixLength: () => state.prefixLength,
-        getGenerateCount: () => Math.max(1, Math.min(state.maxGenerateCount, state.generateCount)),
+        getGenerateCount: () => state.generateCount,
         isRandomDomain: () => state.randomDomainSuffix,
     };
 }

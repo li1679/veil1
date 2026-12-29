@@ -1,7 +1,7 @@
 import { readRuntimeConfigStatus } from './runtimeConfig.js';
 
 const HEALTH_SERVICE_NAME = 'veil';
-const HEALTH_VERSION = 'p7';
+const HEALTH_VERSION = '2.0';
 
 export function registerHealthRoutes(router) {
   router.get('/api/health', handleHealth);

@@ -1,9 +1,9 @@
-import { isTokenMatch } from './requestAuthTokens.js';
+import { isTokenMatch, readBearer } from './requestAuthTokens.js';
 
 export function authenticatePublicApiRequest(context) {
   const expectedKey = readPublicApiKey(context.env);
   if (!expectedKey) {
-    return Response.json({ error: 'PUBLIC_API_KEY not configured' }, { status: 500 });
+    return Response.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
   const providedKey = readProvidedApiKey(context.request);
@@ -23,8 +23,5 @@ function readPublicApiKey(env) {
 }
 
 function readProvidedApiKey(request) {
-  return request.headers.get('X-API-Key') ||
-    request.headers.get('x-api-key') ||
-    request.headers.get('X-Api-Key') ||
-    '';
+  return readBearer(request) || request.headers.get('X-API-Key') || '';
 }

@@ -22,19 +22,24 @@ test('asset auth resolution does not treat the JWT secret as a root admin token'
   assert.equal(await resolveAuthPayload(request, 'jwt-secret'), false);
 });
 
-test('security rate limiter blocks abusive sensitive endpoint bursts by client IP', async () => {
+test('security rate limiter blocks abusive sensitive endpoint bursts by client IP', async (t) => {
+  let now = 1000;
+  t.mock.method(Date, 'now', () => now);
   const { checkSecurityRateLimit, resetSecurityRateLimits } = await import('../src/securityRateLimit.js');
   resetSecurityRateLimits();
   const env = { RATE_LIMIT_LOGIN_PER_MINUTE: '2', RATE_LIMIT_WINDOW_MS: '60000' };
-  const request = new Request('https://veil.test/api/login', {
+  const request = new Request('http://localhost/api/login', {
     method: 'POST',
     headers: { 'CF-Connecting-IP': '203.0.113.10' },
     body: '{}',
   });
 
-  assert.equal(checkSecurityRateLimit(request, env, 1000), null);
-  assert.equal(checkSecurityRateLimit(request, env, 2000), null);
-  const limited = checkSecurityRateLimit(request, env, 3000);
+  assert.equal(await checkSecurityRateLimit(request, env), null);
+  now += 1000;
+  assert.equal(await checkSecurityRateLimit(request, env), null);
+  now += 1000;
+  const limited = await checkSecurityRateLimit(request, env);
+  assert.equal((await checkSecurityRateLimit(new Request('https://veil.test/api/login', { method: 'POST' }), env)).status, 503);
 
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get('Retry-After'), '58');
@@ -54,8 +59,8 @@ test('security rate limiter is explicit and easy to disable', async () => {
     body: '{}',
   });
 
-  assert.equal(checkSecurityRateLimit(request, env, 1000), null);
-  assert.equal(checkSecurityRateLimit(request, env, 2000), null);
+  assert.equal(await checkSecurityRateLimit(request, env), null);
+  assert.equal(await checkSecurityRateLimit(request, env), null);
 });
 
 test('receive handler rejects oversized inbound email content before storage', async () => {

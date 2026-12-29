@@ -1,4 +1,6 @@
-import { getMailboxIdByAddress, getOrCreateMailboxId } from './mailboxRepository.js';
+import { invalidateSystemStatCache, invalidateUserQuotaCache, updateMailboxIdCache } from './cacheHelper.js';
+import { AVAILABLE_SLOTS, prepareMailboxInsert } from './mailboxCreation.js';
+import { checkMailboxOwnership } from './mailboxRepository.js';
 
 export async function createUser(db, {
   username,
@@ -6,16 +8,19 @@ export async function createUser(db, {
   passwordHash = null,
   role = 'user',
   mailboxLimit = 10,
+  canSend = 0,
   status = 'Active'
 }) {
   const uname = String(username || '').trim().toLowerCase();
   if (!uname) throw new Error('用户名不能为空');
 
-  await db.prepare('INSERT INTO users (username, name, password_hash, role, can_send, mailbox_limit, status) VALUES (?, ?, ?, ?, 0, ?, ?)')
-    .bind(uname, normalizeUserName(name, uname), passwordHash, role, Number(mailboxLimit), normalizeUserStatus(status)).run();
-  const res = await db.prepare('SELECT id, username, name, role, can_send, mailbox_limit, status, created_at FROM users WHERE username = ? LIMIT 1')
-    .bind(uname).all();
-  return res?.results?.[0];
+  const { results } = await db.prepare(`
+    INSERT INTO users (username, name, password_hash, role, can_send, mailbox_limit, status)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    RETURNING id, username, name, role, can_send, mailbox_limit, status, created_at
+  `).bind(uname, normalizeUserName(name, uname), passwordHash, role, canSend ? 1 : 0,
+    Number(mailboxLimit), normalizeUserStatus(status)).all();
+  return results[0];
 }
 
 function normalizeUserStatus(status) {
@@ -34,7 +39,7 @@ export async function updateUser(db, userId, fields) {
 
   await db.prepare(`UPDATE users SET ${update.setClauses.join(', ')} WHERE id = ?`)
     .bind(...update.values, userId).run();
-  await invalidateUserUpdateCaches(db, userId, nextFields);
+  if ('mailbox_limit' in nextFields) invalidateUserQuotaCache(db, userId);
 }
 
 function normalizeUserFields(fields) {
@@ -58,72 +63,57 @@ function buildUserUpdate(fields) {
   return setClauses.length ? { setClauses, values } : null;
 }
 
-async function invalidateUserUpdateCaches(db, userId, fields) {
-  const { invalidateUserQuotaCache, invalidateSystemStatCache } = await import('./cacheHelper.js');
-  if ('mailbox_limit' in fields) invalidateUserQuotaCache(db, userId);
-  if ('can_send' in fields) invalidateSystemStatCache(db, `user_can_send_${userId}`);
-}
-
 export async function deleteUser(db, userId) {
   await db.prepare('DELETE FROM users WHERE id = ?').bind(userId).run();
+  invalidateUserQuotaCache(db, userId);
 }
 
 export async function listUsersWithCounts(db, { limit = 50, offset = 0, sort = 'desc' } = {}) {
-  const paging = normalizeUserListPaging({ limit, offset, sort });
-  const users = await loadUserPage(db, paging);
-  if (!users.length) return [];
-
-  const countMap = await loadMailboxCountsByUser(db, users.map((user) => user.id));
-  return users.map((user) => ({ ...user, mailbox_count: countMap.get(user.id) || 0 }));
-}
-
-function normalizeUserListPaging({ limit, offset, sort }) {
-  return {
-    orderDirection: sort === 'asc' ? 'ASC' : 'DESC',
-    limit: Math.max(1, Math.min(100, Number(limit) || 50)),
-    offset: Math.max(0, Number(offset) || 0)
-  };
-}
-
-async function loadUserPage(db, paging) {
-  const sql = `
-    SELECT u.id, u.username, u.name, u.role, u.mailbox_limit, u.can_send, u.status, u.created_at
-    FROM users u
-    ORDER BY datetime(u.created_at) ${paging.orderDirection}
-    LIMIT ? OFFSET ?
-  `;
-  const { results } = await db.prepare(sql).bind(paging.limit, paging.offset).all();
-  return results || [];
-}
-
-async function loadMailboxCountsByUser(db, userIds) {
-  const placeholders = userIds.map(() => '?').join(',');
+  const order = sort === 'asc' ? 'ASC' : 'DESC';
   const { results } = await db.prepare(`
-    SELECT user_id, COUNT(1) AS c
-    FROM user_mailboxes
-    WHERE user_id IN (${placeholders})
-    GROUP BY user_id
-  `).bind(...userIds).all();
-  return new Map((results || []).map((row) => [row.user_id, row.c]));
+    SELECT u.id, u.username, u.name, u.role, u.mailbox_limit, u.can_send, u.status, u.created_at,
+           (SELECT COUNT(*) FROM user_mailboxes WHERE user_id = u.id) AS mailbox_count
+    FROM users u
+    ORDER BY u.created_at ${order}, u.id ${order}
+    LIMIT ? OFFSET ?
+  `).bind(Math.max(1, Math.min(100, Number(limit) || 50)), Math.max(0, Number(offset) || 0)).all();
+  return results;
 }
 
 export async function assignMailboxToUser(db, { userId = null, username = null, address, expiresAt }) {
-  const { getCachedUserQuota, invalidateUserQuotaCache } = await import('./cacheHelper.js');
   const normalized = normalizeMailboxAssignmentAddress(address);
   const uid = await resolveUserId(db, { userId, username });
 
-  const quota = await getCachedUserQuota(db, uid, { fresh: true });
-  if (quota.used >= quota.limit) throw new Error('已达到邮箱上限');
-
-  const mailboxId = await getOrCreateMailboxId(db, normalized, { createdByUserId: uid, expiresAt });
-  await bindMailboxToUser(db, uid, mailboxId);
+  // Only this explicit admin action may share an existing mailbox. A new
+  // mailbox was already bound by the creator trigger in the first statement.
+  const [created, assigned] = await db.batch([
+    prepareMailboxInsert(db, [normalized], { userId: uid, expiresAt }),
+    db.prepare(`
+      INSERT INTO user_mailboxes (user_id, mailbox_id)
+      SELECT ?, m.id FROM mailboxes m WHERE m.address = ?
+        AND NOT EXISTS (SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = m.id)
+        AND ${AVAILABLE_SLOTS} > 0
+      RETURNING mailbox_id
+    `).bind(uid, normalized, uid, uid),
+    db.prepare(`
+      UPDATE mailboxes SET created_by_user_id = ?
+      WHERE address = ? AND created_by_user_id IS NULL
+        AND EXISTS (SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = mailboxes.id)
+    `).bind(uid, normalized, uid)
+  ]);
+  const id = created.results[0]?.id || assigned.results[0]?.mailbox_id;
+  if (!id && !(await checkMailboxOwnership(db, normalized, uid)).ownedByUser) {
+    throw new Error('已达到邮箱上限');
+  }
+  if (created.results.length) invalidateSystemStatCache(db, 'total_mailboxes');
+  if (id) updateMailboxIdCache(db, normalized, id);
   invalidateUserQuotaCache(db, uid);
   return { success: true };
 }
 
 function normalizeMailboxAssignmentAddress(address) {
   const normalized = String(address || '').trim().toLowerCase();
-  if (!normalized) throw new Error('邮箱地址无效');
+  if (!/^[^@\s]+@[^@\s]+$/.test(normalized)) throw new Error('邮箱地址无效');
   return normalized;
 }
 
@@ -137,20 +127,6 @@ async function resolveUserId(db, { userId = null, username = null }) {
   return result.results[0].id;
 }
 
-async function bindMailboxToUser(db, userId, mailboxId) {
-  const result = await db.prepare(`
-    INSERT OR IGNORE INTO user_mailboxes (user_id, mailbox_id)
-    SELECT ?, ? WHERE (SELECT COUNT(1) FROM user_mailboxes WHERE user_id = ?) <
-      (SELECT mailbox_limit FROM users WHERE id = ?)
-  `).bind(userId, mailboxId, userId, userId).run();
-  if (!result.meta?.changes) {
-    const existing = await db.prepare('SELECT 1 FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ?').bind(userId, mailboxId).all();
-    if (!existing.results?.length) throw new Error('已达到邮箱上限');
-  }
-  await db.prepare('UPDATE mailboxes SET created_by_user_id = COALESCE(created_by_user_id, ?) WHERE id = ?')
-    .bind(userId, mailboxId).run();
-}
-
 export async function getUserMailboxes(db, userId, limit = 100) {
   const sql = `
     SELECT m.id, m.address, m.created_at, um.is_pinned,
@@ -158,7 +134,7 @@ export async function getUserMailboxes(db, userId, limit = 100) {
     FROM user_mailboxes um
     JOIN mailboxes m ON m.id = um.mailbox_id
     WHERE um.user_id = ?
-    ORDER BY um.is_pinned DESC, datetime(m.created_at) DESC
+    ORDER BY um.is_pinned DESC, m.created_at DESC, m.id DESC
     LIMIT ?
   `;
   const { results } = await db.prepare(sql).bind(userId, Math.min(limit, 200)).all();
@@ -166,20 +142,17 @@ export async function getUserMailboxes(db, userId, limit = 100) {
 }
 
 export async function unassignMailboxFromUser(db, { userId = null, username = null, address }) {
-  const { invalidateUserQuotaCache } = await import('./cacheHelper.js');
   const normalized = normalizeMailboxAssignmentAddress(address);
-  const mailboxId = await getMailboxIdByAddress(db, normalized);
-  if (!mailboxId) throw new Error('邮箱不存在');
-
   const uid = await resolveUserId(db, { userId, username });
-  await requireUserMailboxBinding(db, uid, mailboxId);
-  await db.prepare('DELETE FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ?').bind(uid, mailboxId).run();
+  const { results } = await db.prepare(`
+    DELETE FROM user_mailboxes
+    WHERE user_id = ? AND mailbox_id = (SELECT id FROM mailboxes WHERE address = ?)
+    RETURNING mailbox_id
+  `).bind(uid, normalized).all();
+  if (!results.length) {
+    const { exists } = await checkMailboxOwnership(db, normalized, uid);
+    throw new Error(exists ? '该邮箱未分配给该用户' : '邮箱不存在');
+  }
   invalidateUserQuotaCache(db, uid);
   return { success: true };
-}
-
-async function requireUserMailboxBinding(db, userId, mailboxId) {
-  const checkRes = await db.prepare('SELECT id FROM user_mailboxes WHERE user_id = ? AND mailbox_id = ? LIMIT 1')
-    .bind(userId, mailboxId).all();
-  if (!checkRes.results?.length) throw new Error('该邮箱未分配给该用户');
 }

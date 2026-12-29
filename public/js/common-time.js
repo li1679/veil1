@@ -2,6 +2,16 @@ const MINUTE_MS = 60000;
 const HOUR_MS = 3600000;
 const DAY_MS = 86400000;
 const WEEK_MS = 604800000;
+let localExpiry;
+
+export function formatExpiry(value) {
+    localExpiry ??= new Intl.DateTimeFormat('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+    });
+    const date = parseDateInput(value);
+    return date && !Number.isNaN(date.getTime()) ? localExpiry.format(date) : '';
+}
 
 function parseDateInput(dateString) {
     if (!dateString) return null;

@@ -21,12 +21,13 @@ export async function handleListMailboxes(ctx) {
 function readMailboxListQuery(url) {
   const scope = String(url.searchParams.get('scope') || '').trim().toLowerCase();
   return {
-    limit: Math.min(parseInt(url.searchParams.get('limit') || '10', 10), 100),
-    offset: Math.max(parseInt(url.searchParams.get('offset') || '0', 10), 0),
+    limit: Math.max(1, Math.min(parseInt(url.searchParams.get('limit'), 10) || 10, 100)),
+    offset: Math.max(parseInt(url.searchParams.get('offset'), 10) || 0, 0),
     q: String(url.searchParams.get('q') || '').trim().toLowerCase(),
     domain: String(url.searchParams.get('domain') || '').trim().toLowerCase(),
     canLoginParam: String(url.searchParams.get('can_login') || '').trim(),
     createdByUserId: Number(String(url.searchParams.get('created_by') || '').trim() || 0),
+    creator: (url.searchParams.get('creator') || '').trim().toLowerCase(),
     ownOnly: scope === 'own' || scope === 'mine' || scope === 'self'
   };
 }
@@ -35,22 +36,31 @@ async function listAllMailboxes(ctx, query) {
   const payload = ctx.getJwtPayload();
   const adminUid = Number(payload?.userId || 0);
   const filters = buildMailboxFilters(query);
-  const listBindParams = [adminUid || 0, ...filters.params, query.limit, query.offset];
-  const { results } = await ctx.db.prepare(`
-    SELECT m.id, m.address, m.created_at, COALESCE(m.remark, '') AS remark, COALESCE(um.is_pinned, 0) AS is_pinned,
-           m.created_by_user_id AS created_by_user_id, COALESCE(cu.username, '') AS created_by_username,
-           CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
-           COALESCE(m.can_login, 0) AS can_login
-    FROM mailboxes m
-    LEFT JOIN users cu ON cu.id = m.created_by_user_id
-    LEFT JOIN user_mailboxes um ON um.mailbox_id = m.id AND um.user_id = ?
-    ${filters.whereClause}
-    ORDER BY is_pinned DESC, m.created_at DESC
-    LIMIT ? OFFSET ?
-  `).bind(...listBindParams).all();
-  const total = await countAllMailboxes(ctx.db, filters);
+  const listBindParams = [adminUid || ctx.adminName, ...filters.params, query.limit, query.offset];
+  const list = ctx.db.prepare(`
+    WITH page AS (
+      SELECT m.id, m.address, m.created_at, m.expires_at, COALESCE(m.remark, '') AS remark,
+             COALESCE(um.is_pinned, 0) AS is_pinned, m.created_by_user_id,
+             CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
+             COALESCE(m.can_login, 0) AS can_login
+      FROM mailboxes m
+      LEFT JOIN user_mailboxes um ON um.mailbox_id = m.id
+        AND um.user_id = ${adminUid ? '?' : '(SELECT id FROM users WHERE username = ?)'}
+      ${filters.whereClause}
+      ORDER BY is_pinned DESC, m.created_at DESC, m.id DESC
+      LIMIT ? OFFSET ?
+    )
+    SELECT page.*, COALESCE(cu.username, '') AS created_by_username,
+           (SELECT COUNT(*) FROM messages WHERE mailbox_id = page.id) AS email_count
+    FROM page LEFT JOIN users cu ON cu.id = page.created_by_user_id
+    ORDER BY page.is_pinned DESC, page.created_at DESC, page.id DESC
+  `).bind(...listBindParams);
+  const count = ctx.db.prepare(`SELECT COUNT(*) AS total FROM mailboxes m ${filters.whereClause}`);
+  const [page, totals] = await ctx.db.batch([list, filters.params.length ? count.bind(...filters.params) : count]);
+  const results = page.results;
+  const total = Number(totals.results[0].total);
   return Response.json({
-    mailboxes: mapMailboxRows(results || []),
+    mailboxes: results,
     pagination: buildPagination(query, total, results || [])
   });
 }
@@ -59,11 +69,11 @@ function buildMailboxFilters(query, baseConditions = [], baseParams = [], includ
   const conditions = [...baseConditions];
   const params = [...baseParams];
   if (query.q) {
-    conditions.push('LOWER(m.address) LIKE LOWER(?)');
+    conditions.push('m.address LIKE ?');
     params.push(toSearchLike(query.q));
   }
   if (query.domain) {
-    conditions.push('LOWER(m.domain) = LOWER(?)');
+    conditions.push('m.domain = ?');
     params.push(query.domain);
   }
   if (query.canLoginParam === 'true') conditions.push('m.can_login = 1');
@@ -71,20 +81,14 @@ function buildMailboxFilters(query, baseConditions = [], baseParams = [], includ
   if (includeCreatedBy && query.createdByUserId > 0) {
     conditions.push('m.created_by_user_id = ?');
     params.push(query.createdByUserId);
+  } else if (includeCreatedBy && query.creator) {
+    conditions.push('m.created_by_user_id IN (SELECT id FROM users WHERE instr(username, ?) > 0)');
+    params.push(query.creator);
   }
   return {
     whereClause: conditions.length > 0 ? 'WHERE ' + conditions.join(' AND ') : '',
     params
   };
-}
-
-async function countAllMailboxes(db, filters) {
-  const { results } = await db.prepare(`
-    SELECT COUNT(1) AS total
-    FROM mailboxes m
-    ${filters.whereClause}
-  `).bind(...filters.params).all();
-  return Number(results?.[0]?.total || 0);
 }
 
 function buildPagination(query, total, rows) {
@@ -99,21 +103,6 @@ function buildPagination(query, total, rows) {
   };
 }
 
-function mapMailboxRows(rows) {
-  return rows.map((row) => ({
-    id: row.id || 0,
-    address: row.address,
-    created_at: row.created_at,
-    remark: row.remark || '',
-    is_pinned: row.is_pinned,
-    created_by_user_id: row.created_by_user_id || null,
-    created_by_username: row.created_by_username || '',
-    password_is_default: row.password_is_default,
-    can_login: row.can_login,
-    email_count: row.email_count || 0
-  }));
-}
-
 async function listOwnedMailboxes(ctx, query) {
   const uid = await resolveOwnedUserId(ctx);
   if (!uid) return Response.json([]);
@@ -121,14 +110,14 @@ async function listOwnedMailboxes(ctx, query) {
   const filters = buildMailboxFilters(query, ['um.user_id = ?'], [uid], false);
   const bindParams = [...filters.params, query.limit, query.offset];
   const { results } = await ctx.db.prepare(`
-    SELECT m.id, m.address, m.created_at, COALESCE(m.remark, '') AS remark, um.is_pinned,
+    SELECT m.id, m.address, m.created_at, m.expires_at, COALESCE(m.remark, '') AS remark, um.is_pinned,
            CASE WHEN (m.password_hash IS NULL OR m.password_hash = '') THEN 1 ELSE 0 END AS password_is_default,
            COALESCE(m.can_login, 0) AS can_login,
            (SELECT COUNT(1) FROM messages WHERE mailbox_id = m.id) AS email_count
     FROM user_mailboxes um
     JOIN mailboxes m ON m.id = um.mailbox_id
     ${filters.whereClause}
-    ORDER BY um.is_pinned DESC, m.created_at DESC
+    ORDER BY um.is_pinned DESC, m.created_at DESC, m.id DESC
     LIMIT ? OFFSET ?
   `).bind(...bindParams).all();
   return Response.json(results || []);

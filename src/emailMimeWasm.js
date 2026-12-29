@@ -1,7 +1,10 @@
 import { bytesToBinaryString, parseHeaders } from './emailParserSource.js';
 
-const MIN_WASM_BYTES = 1024;
-const MAX_WASM_BYTES = 4 * 1024 * 1024;
+const MAX_REUSED_BYTES = 4 * 1024 * 1024;
+const MAX_WASM_BYTES = 32 * 1024 * 1024;
+// Part in rust/email-mime/src/index.rs: start, header_end, body, end, next.
+const STRIDE = 5;
+const NEXT = 4;
 let wasmModule;
 let kernel;
 
@@ -10,88 +13,92 @@ export function configureEmailMimeWasm(module) {
   kernel = undefined;
 }
 
-export function withEmailMimeBytes(raw, parse) {
+function withBuffer(raw, read) {
   if (!wasmModule) return undefined;
   const bytes = raw instanceof ArrayBuffer ? new Uint8Array(raw)
     : ArrayBuffer.isView(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
     : null;
-  if (!bytes || bytes.length < MIN_WASM_BYTES || bytes.length > MAX_WASM_BYTES) return undefined;
+  if (!bytes?.length || bytes.length > MAX_WASM_BYTES) return undefined;
 
-  kernel ??= new WebAssembly.Instance(wasmModule).exports;
-  return withBuffer(bytes.length * 2, (ptr) => {
-    view(ptr, bytes.length).set(bytes);
-    return parse(range(ptr, bytes.length), ptr + bytes.length);
-  });
-}
-
-function withBuffer(length, use) {
-  const ptr = kernel.mime_alloc(length);
+  // Wasm pages never shrink. Don't pin a large message's high-water mark
+  // in the isolate for subsequent small messages.
+  const wasm = bytes.length > MAX_REUSED_BYTES
+    ? new WebAssembly.Instance(wasmModule).exports
+    : (kernel ??= new WebAssembly.Instance(wasmModule).exports);
+  const handle = wasm.mime_alloc(bytes.length);
   try {
-    return use(ptr);
+    const ptr = wasm.mime_bytes(handle);
+    new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    return read({ wasm, handle, ptr, bytes });
   } finally {
-    kernel.mime_dealloc(ptr, length);
+    wasm.mime_dealloc(handle);
   }
 }
 
-function view(ptr, length) {
-  return new Uint8Array(kernel.memory.buffer, ptr, length);
+// Synchronous visit only. Any bytes returned to the caller must be detached
+// from the arena via slice(); body text is decoded directly from the view.
+export function withEmailMimeBytes(raw, read) {
+  return withBuffer(raw, (source) => {
+    const { wasm, handle } = source;
+    const table = wasm.mime_index(handle);
+    if (!table) throw new RangeError('MIME part or nesting limit exceeded');
+    // Obtain views *after* indexing because the index can grow Wasm memory.
+    const memory = wasm.memory.buffer;
+    const count = new Uint32Array(memory, table, STRIDE)[NEXT];
+    source.index = new Uint32Array(memory, table, count * STRIDE);
+    return read(entityAt(source, 0));
+  });
 }
 
-function range(ptr, length) {
-  return { ptr, length };
-}
-
-export function mimeBinaryString({ ptr, length }, onlyHtml = false) {
-  const bytes = view(ptr, length);
-  return onlyHtml && !bytes.includes(60) ? '' : bytesToBinaryString(bytes);
-}
-
-export function splitMimeHeaders({ ptr, length }) {
-  const end = kernel.header_end(ptr, length);
-  if (end === length) return { headers: {}, body: range(ptr, length) };
-  const size = view(ptr + end, 1)[0] === 13 ? 4 : 2;
+function entityAt(source, i) {
+  const { index, bytes } = source;
+  const start = index[i];
+  const headEnd = index[i + 1];
+  const offset = index[i + 2];
+  const length = index[i + 3] - offset;
+  const nested = i !== 0;
+  const headers = parseHeaders(bytes.subarray(start, headEnd));
   return {
-    headers: parseHeaders(mimeBinaryString(range(ptr, end))),
-    body: range(ptr + end + size, length - end - size),
+    headers,
+    range: { offset, length, nested },
+    decode: (encoding) => decode(source, offset, length, encoding, nested),
+    htmlSource: () => readRawHtml(bytes.subarray(offset, offset + length), nested),
+    *children() {
+      const end = index[i + NEXT] * STRIDE;
+      for (let child = i + STRIDE; child < end; child = index[child + NEXT] * STRIDE) {
+        yield entityAt(source, child);
+      }
+    },
   };
 }
 
-export function decodeMimeTransfer({ ptr, length }, encoding, scratch) {
-  if (encoding === 'quoted-printable') return view(scratch, kernel.decode_qp(ptr, length, scratch));
-  if (encoding !== 'base64') return view(ptr, length);
-  const written = kernel.decode_base64(ptr, length, scratch);
-  return written < 0 ? new TextEncoder().encode(mimeBinaryString(range(ptr, length))) : view(scratch, written);
-}
-
-export function* splitMimeParts({ ptr, length }, boundary) {
-  const delimiter = '--' + boundary;
-  const delimiterPtr = kernel.mime_alloc(delimiter.length);
-  try {
-    view(delimiterPtr, delimiter.length).set(Uint8Array.from(delimiter, (char) => char.charCodeAt(0)));
-    let cursor = 0;
-    let part = -1;
-    while (cursor < length) {
-      const match = kernel.find_boundary(ptr + cursor, length - cursor, delimiterPtr, delimiter.length);
-      if (!match) break;
-      const line = cursor + (match & 0x7fffffff) - 1;
-      const bytes = view(ptr, length);
-      let partEnd = line - 1;
-      if (bytes[partEnd - 1] === 13) partEnd -= 1;
-      if (part >= 0 && partEnd > part) yield normalizedPart(ptr + part, partEnd - part);
-
-      const newline = view(ptr, length).indexOf(10, line);
-      cursor = newline < 0 ? length : newline + 1;
-      part = match < 0 ? -1 : cursor;
-    }
-  } finally {
-    kernel.mime_dealloc(delimiterPtr, delimiter.length);
+function readRawHtml(bytes, nested) {
+  // A bare '<' is common in Content-ID headers. Every HTML recovery rule
+  // requires a closing tag, so skip building a multi-MiB binary string here.
+  for (let i = bytes.indexOf(60); i !== -1; i = bytes.indexOf(60, i + 1)) {
+    if (bytes[i + 1] === 47) return binaryString(bytes, nested);
   }
+  return '';
 }
 
-function normalizedPart(ptr, length) {
-  // Defer normalization until the parser actually visits this part.
-  return (parse) => withBuffer(length, (normalized) => {
-    const written = kernel.copy_lf(ptr, length, normalized);
-    return parse(range(normalized, written));
-  });
+function binaryString(bytes, nested) {
+  const raw = bytesToBinaryString(bytes);
+  return nested ? raw.replace(/\r\n/g, '\n') : raw;
+}
+
+function decode(source, offset, length, encoding, nested) {
+  const { wasm, handle, ptr, bytes } = source;
+  const codec = encoding === 'base64' ? 1 : encoding === 'quoted-printable' ? 2 : 0;
+  if (!codec && !nested) return bytes.subarray(offset, offset + length);
+  const written = wasm.mime_decode(handle, offset, length, codec, nested);
+  if (written === -1) {
+    return new TextEncoder().encode(binaryString(bytes.subarray(offset, offset + length), nested));
+  }
+  if (written < 0) throw new RangeError('Invalid MIME byte range');
+  return new Uint8Array(wasm.memory.buffer, ptr + offset, written);
+}
+
+// R2 already supplied the encoded body, so do not parse it as a new EML.
+export function decodeMimeRange(raw, { encoding, nested }) {
+  return withBuffer(raw, (source) => decode(source, 0, source.bytes.length, encoding, nested).slice());
 }

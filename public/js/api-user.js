@@ -38,8 +38,7 @@ async function resolveUserMailboxAddress(userId, mailboxId) {
     const mailboxKey = normalizeId(mailboxId);
     const cached = userMailboxCache.get(userKey);
     if (cached && cached.has(mailboxKey)) return cached.get(mailboxKey);
-    const mailboxes = await fetchUserMailboxes(userKey);
-    cacheUserMailboxes(userKey, mailboxes);
+    await fetchUserMailboxes(userKey);
     const refreshed = userMailboxCache.get(userKey);
     return refreshed ? refreshed.get(mailboxKey) : undefined;
 }
@@ -106,7 +105,8 @@ export const userAPI = {
             status: userData.status || 'Active',
         };
         const created = await request('/api/users', { method: 'POST', body: JSON.stringify(payload) });
-        await assignInitialMailboxIfNeeded(userData, payload.username);
+        try { await assignInitialMailboxIfNeeded(userData, payload.username); }
+        catch (error) { return { ...created, assignmentError: error.message }; }
         return created;
     },
 

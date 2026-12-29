@@ -1,148 +1,70 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { clearAllCache } from '../src/cacheHelper.js';
 import { handleApiRequest } from '../src/apiHandlers.js';
-import { createFakeD1 } from './helpers/fake-d1.mjs';
+import { createSqliteD1 } from './helpers/sqlite-d1.mjs';
 
-const originalFetch = globalThis.fetch;
+function setup(t) {
+  const { db, sqlite } = createSqliteD1();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    INSERT INTO users(id,username,can_send) VALUES (42,'writer',1),(43,'blocked',0);
+    INSERT INTO mailboxes(address,local_part,domain,created_by_user_id) VALUES
+      ('owned@example.com','owned','example.com',42),('other@example.net','other','example.net',42),
+      ('stolen@example.com','stolen','example.com',43);
+  `);
+  function send(payload, uid = 42) {
+    const path = Array.isArray(payload) ? '/api/send/batch' : '/api/send';
+    return handleApiRequest(new Request('https://veil.test' + path, {
+      method: 'POST', body: JSON.stringify(payload),
+    }), db, ['example.com','example.net'], {
+      resendApiKey: 'example.com=resend-key,example.net=second-key',
+      authPayload: { role: 'user', userId: uid, username: uid === 42 ? 'writer' : 'blocked' },
+      adminName: 'admin',
+    });
+  }
+  return { sqlite, send };
+}
 
-test('send API sends from an owned mailbox and records the Resend id', async (t) => {
-  clearAllCache();
-  t.after(() => {
-    globalThis.fetch = originalFetch;
-  });
+const email = { from: 'Owned <owned@example.com>', fromName: 'Tester', to: 'target@example.net', subject: 'Hello', text: 'Body' };
 
-  const fetchCalls = [];
-  globalThis.fetch = async (url, options) => {
-    fetchCalls.push({ url, options, body: JSON.parse(options.body) });
+test('send uses only an authorized sender and logs the correct account', async t => {
+  const { sqlite, send } = setup(t);
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push([url, options.headers.Authorization, JSON.parse(options.body)]);
     return Response.json({ id: 'resend_123' });
-  };
-
-  const sentRows = [];
-  const db = createFakeD1([
-    { match: /SELECT can_send FROM users WHERE id = \?/, all: () => [{ can_send: 1 }] },
-    {
-      match: /SELECT id FROM mailboxes WHERE address = \? LIMIT 1/,
-      all: ({ params }) => {
-        assert.equal(params[0], 'owned@example.com');
-        return [{ id: 77 }];
-      },
-    },
-    {
-      match: /SELECT id FROM user_mailboxes WHERE user_id = \? AND mailbox_id = \? LIMIT 1/,
-      all: ({ params }) => {
-        assert.deepEqual(params, [42, 77]);
-        return [{ id: 500 }];
-      },
-    },
-    {
-      match: /INSERT INTO sent_emails \(user_id, resend_id, from_name, from_addr, to_addrs, subject, html_content, text_content, status, scheduled_at\)/,
-      run: ({ params }) => {
-        sentRows.push(params);
-        return 1;
-      },
-    },
-  ]);
-  const request = new Request('https://veil.test/api/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: 'Owned <owned@example.com>',
-      fromName: 'Tester',
-      to: 'target@example.net',
-      subject: 'Hello',
-      text: 'Body',
-    }),
   });
-
-  const response = await handleApiRequest(request, db, ['example.com'], {
-    resendApiKey: 'example.com=resend-key',
-    authPayload: { role: 'user', userId: 42, username: 'writer' },
-    adminName: 'admin',
-  });
-
+  const blocked = await send({ ...email, from: 'stolen@example.com' }, 43);
+  assert.equal(blocked.status, 403);
+  assert.match(await blocked.text(), /未授权发件/);
+  const stolen = await send({ ...email, from: 'stolen@example.com' });
+  assert.equal(stolen.status, 403);
+  assert.match(await stolen.text(), /from 地址不属于当前用户/);
+  const response = await send(email);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { success: true, id: 'resend_123' });
-  assert.equal(fetchCalls.length, 1);
-  assert.equal(fetchCalls[0].url, 'https://api.resend.com/emails');
-  assert.equal(fetchCalls[0].options.headers.Authorization, 'Bearer resend-key');
-  assert.deepEqual(fetchCalls[0].body, {
-    from: 'Tester <owned@example.com>',
-    to: ['target@example.net'],
-    subject: 'Hello',
-    text: 'Body',
-  });
-  assert.deepEqual(sentRows[0], [
-    42,
-    'resend_123',
-    'Tester',
-    'owned@example.com',
-    'target@example.net',
-    'Hello',
-    null,
-    'Body',
-    'delivered',
-    null,
-  ]);
+  assert.deepEqual(calls, [['https://api.resend.com/emails', 'Bearer resend-key', {
+    from: 'Tester <owned@example.com>', to: [email.to], subject: email.subject, text: email.text,
+  }]]);
+  const rows = sqlite.prepare('SELECT user_id,resend_id,from_name,from_addr,to_addrs,subject,html_content,text_content,status,scheduled_at FROM sent_emails').all();
+  assert.deepEqual(rows.map(Object.values), [[42,'resend_123','Tester','owned@example.com','target@example.net','Hello',null,'Body','delivered',null]]);
 });
 
-test('send API rejects unowned from addresses before calling Resend', async (t) => {
-  clearAllCache();
-  t.after(() => {
-    globalThis.fetch = originalFetch;
+test('multi-domain receipts stay in request order, partial failures never echo provider secrets', async t => {
+  const { sqlite, send } = setup(t);
+  let fail = false;
+  t.mock.method(globalThis, 'fetch', async (_, options) => {
+    const second = options.headers.Authorization === 'Bearer second-key';
+    if (second && fail) return Response.json({ message: 'second-key' }, { status: 500 });
+    return Response.json({ data: second ? [{ id: 'b' }] : [{ id: 'a' },{ id: 'c' }] });
   });
-  globalThis.fetch = async () => {
-    throw new Error('Resend should not be called');
-  };
-
-  const db = createFakeD1([
-    { match: /SELECT can_send FROM users WHERE id = \?/, all: () => [{ can_send: 1 }] },
-    { match: /SELECT id FROM mailboxes WHERE address = \? LIMIT 1/, all: () => [{ id: 88 }] },
-    { match: /SELECT id FROM user_mailboxes WHERE user_id = \? AND mailbox_id = \? LIMIT 1/, all: () => [] },
-  ]);
-  const request = new Request('https://veil.test/api/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: 'stolen@example.com',
-      to: 'target@example.net',
-      subject: 'Hello',
-      text: 'Body',
-    }),
-  });
-
-  const response = await handleApiRequest(request, db, ['example.com'], {
-    resendApiKey: 'example.com=resend-key',
-    authPayload: { role: 'user', userId: 43, username: 'writer2' },
-    adminName: 'admin',
-  });
-
-  assert.equal(response.status, 403);
-  assert.match(await response.text(), /from 地址不属于当前用户/);
-});
-
-test('send API rejects users without send permission before ownership checks', async () => {
-  clearAllCache();
-  const db = createFakeD1([
-    { match: /SELECT can_send FROM users WHERE id = \?/, all: () => [{ can_send: 0 }] },
-  ]);
-  const request = new Request('https://veil.test/api/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      from: 'owned@example.com',
-      to: 'target@example.net',
-      subject: 'Hello',
-      text: 'Body',
-    }),
-  });
-
-  const response = await handleApiRequest(request, db, ['example.com'], {
-    resendApiKey: 'example.com=resend-key',
-    authPayload: { role: 'user', userId: 44, username: 'blocked' },
-    adminName: 'admin',
-  });
-
-  assert.equal(response.status, 403);
-  assert.match(await response.text(), /未授权发件/);
+  const items = [email, { ...email, from: 'other@example.net' }, email];
+  const response = await send(items);
+  assert.deepEqual((await response.json()).result.map(r => r.id), ['a','b','c']);
+  assert.equal(sqlite.prepare("SELECT from_addr FROM sent_emails WHERE resend_id='b'").get().from_addr, 'other@example.net');
+  fail = true;
+  const partial = await send(items);
+  assert.equal(partial.status, 207);
+  assert.doesNotMatch(await partial.text(), /second-key|resend-key/);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM sent_emails').get().n, 5);
 });

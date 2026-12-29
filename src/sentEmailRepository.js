@@ -1,4 +1,12 @@
-export async function recordSentEmail(db, {
+export function recordSentEmail(db, payload) {
+  return sentInsert(db, payload).run();
+}
+
+export function recordSentBatch(db, payloads) {
+  return db.batch(payloads.map(payload => sentInsert(db, payload)));
+}
+
+function sentInsert(db, {
   userId = null,
   resendId,
   fromName,
@@ -12,10 +20,10 @@ export async function recordSentEmail(db, {
 }) {
   const uid = Number(userId || 0) || null;
   const toAddrs = Array.isArray(to) ? to.join(',') : String(to || '');
-  await db.prepare(`
+  return db.prepare(`
     INSERT INTO sent_emails (user_id, resend_id, from_name, from_addr, to_addrs, subject, html_content, text_content, status, scheduled_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).bind(uid, resendId || null, fromName || null, from, toAddrs, subject, html || null, text || null, status, scheduledAt || null).run();
+  `).bind(uid, resendId || null, fromName || null, from, toAddrs, subject, html || null, text || null, status, scheduledAt || null);
 }
 
 export async function updateSentEmail(db, resendId, fields, userId = null) {

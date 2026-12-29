@@ -21,6 +21,7 @@ test('decodes common HTML entities and collapses whitespace', () => {
   const html = '<p>安全&nbsp;提醒 &amp; 登录 &#20320;&#22909;</p>';
 
   assert.equal(htmlToPreviewText(html), '安全 提醒 & 登录 你好');
+  assert.equal(htmlToPreviewText('&#x110000; &#99999999;'), '\ufffd \ufffd');
 });
 
 test('prefers readable plain text but treats HTML-looking text as HTML', () => {

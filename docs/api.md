@@ -1,510 +1,150 @@
-﻿## API 文档（对齐代码实现）
+# Veil API：一把密钥读写邮箱
 
-本文件以仓库当前代码为准（`src/routes.js` + `src/apiHandlers.js`），用于**外部系统 API 调用**与二次开发。
+在 Worker 的 Secrets 设置独立的 `ROOT_ADMIN_TOKEN`。在可信脚本中使用同一个值发送 `Authorization: Bearer <密钥>`，也可选 `X-API-Key` 或 `X-Admin-Token`。每次只用一种。无需登录、Cookie、第二把公共密钥或接收令牌。
 
-> 注意：部分错误响应为纯文本（非 JSON）。客户端请以 HTTP 状态码为准处理。
+管理密钥具有管理员权限，可以操作全站邮箱、邮件、用户、配额、登录权限、发件和邮件注入。不要在网页、公开客户端、URL、日志或第三方回调中使用这把密钥。它不代替网页密码、会话签名密钥或部署方的发件凭据。
 
----
+## PowerShell：生成邮箱，读取最新验证码
 
-## 0) 基础信息
+将 `VEIL_URL` 设为网站根地址，把管理密钥通过本机的秘密管理方式放入 `VEIL_API_KEY`。
 
-- Base URL：`https://<你的域名>`
-- 业务接口前缀：`/api/*`
-- 健康检查：`GET /api/health`，无需登录，不返回任何 Secret 明文
-- 邮件注入回调（可选，可用 `RECEIVE_TOKEN` 保护）：`POST /receive`
+```powershell
+$base = $env:VEIL_URL.TrimEnd('/')
+$headers = @{ Authorization = "Bearer $env:VEIL_API_KEY" }
 
----
+# access 应为 admin。
+Invoke-RestMethod "$base/api/public/api-key/info" -Headers $headers
 
-## 1) 鉴权方式（外部调用建议优先看这里）
+$box = Invoke-RestMethod "$base/api/generate" -Headers $headers -Method Post -ContentType 'application/json' -Body '{"expiry":"24h"}'
+$box.address
+$address = [uri]::EscapeDataString($box.address)
 
-项目支持以下鉴权方式（按推荐顺序）：
+# 向该邮箱发信后读取验证码；未收到时 code 为 null。
+$first = Invoke-RestMethod "$base/api/public/code?mailbox=$address" -Headers $headers
+$first.code
 
-`GET /api/health`、`POST /api/login`、`POST /api/logout`、`POST /receive` 不走 Cookie/JWT 会话校验。`/receive` 在非本地环境必须配置并携带 `RECEIVE_TOKEN`。
-
-### A. Cookie/JWT 会话（适合浏览器登录）
-
-- `POST /api/login` 成功后服务端会设置 `Set-Cookie: iding-session=...`
-- 后续请求携带 Cookie 即可
-- `GET /api/session` 可用于检查当前会话信息
-
-### B. Root Admin Override（推荐用于外部系统 / Server-to-Server）
-
-当请求携带 **Root 管理员令牌** 时，将跳过 Cookie/JWT 校验，直接视为最高权限（`strictAdmin`）。
-
-#### 推荐配置（更安全）
-
-- `ROOT_ADMIN_TOKEN`：Root 覆盖令牌（Secret，推荐单独设置）
-- `JWT_TOKEN`：JWT 签名密钥（Secret，用于签发/校验 `iding-session`）
-
-#### 安全约束
-
-- Root 覆盖令牌必须显式配置为 `ROOT_ADMIN_TOKEN`、`ROOT_TOKEN`、`ADMIN_API_TOKEN` 或 `ADMIN_TOKEN`
-- `JWT_TOKEN` 只用于签发和校验会话 Cookie，不再作为 Root 覆盖令牌回退值
-
-#### 令牌携带方式（任选其一）
-
-- Header（标准）：`Authorization: Bearer <ROOT_ADMIN_TOKEN>`
-- Header（自定义）：`X-Admin-Token: <ROOT_ADMIN_TOKEN>`
-
-#### 命中后鉴权载荷
-
-`{ "role": "admin", "username": "__root__", "userId": 0 }`
-
-#### 示例
-
-```bash
-curl -H "Authorization: Bearer <ROOT_ADMIN_TOKEN>" https://your.domain/api/session
+# 需要正文时再查详情。
+$inbox = Invoke-RestMethod "$base/api/emails?mailbox=$address" -Headers $headers
+if ($inbox.Count) { Invoke-RestMethod "$base/api/email/$($inbox[0].id)" -Headers $headers }
 ```
 
-### C. /api/public/*（X-API-Key，可选）
+## Node.js 22：一批邮箱一次取码
 
-当你不想用 Cookie/JWT 或 Root Token，而是希望“脚本/自动化”用一个固定 API Key 调用时，可以使用本组接口，并携带 `X-API-Key`。
+[客户端](../client/veil.mjs) 默认读取相同的环境变量，也可用 `createVeil({url, key})`。只允许 HTTPS 或本机 HTTP。
 
-对应接口为：
-
-- `GET /api/public/domains`
-- `GET /api/public/api-key/info`
-- `POST /api/public/batch-create-emails`
-- `POST /api/public/extract-codes`
-
-配置方式：
-
-- 在 Cloudflare Workers 的 Secrets 中设置 `PUBLIC_API_KEY`
-- 调用时带上请求头：`X-API-Key: <PUBLIC_API_KEY>`
-
-示例：
-
-```bash
-# 1) 校验 API Key
-curl -H "X-API-Key: <PUBLIC_API_KEY>" https://your.domain/api/public/api-key/info
-
-# 2) 创建邮箱（脚本用）
-curl -X POST \
-  -H "X-API-Key: <PUBLIC_API_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{"count":1,"expiryDays":7}' \
-  https://your.domain/api/public/batch-create-emails
-
-# 3) 提取验证码（脚本用）
-curl -X POST \
-  -H "X-API-Key: <PUBLIC_API_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{"addresses":["xxx@domain.com"]}' \
-  https://your.domain/api/public/extract-codes
+```js
+import { createVeil } from './client/veil.mjs';
+const mail = createVeil();
+const { created, failed } = await mail.createMany(5, { expiry: '1h' });
+const addresses = created.map(item => item.address);
+const results = await mail.codes(addresses);
+const users = await mail.request('/api/users', { query: { limit: 20 } });
 ```
 
----
+| 需求 | 方法 |
+| --- | --- |
+| 身份、域名 | `mail.info()`、`mail.domains()` |
+| 随机或自定义地址 | `mail.create()`、`mail.create({prefix: 'hello'})` |
+| 筛选邮箱 | `mail.mailboxes({domain, creator, q, limit, offset})` |
+| 单次或批量取码 | `mail.code(address)`、`mail.codes(addresses)` |
+| 只等更新的验证码 | `mail.waitForCode(address, { after: lastMessageId, timeoutMs: 60000, signal })` |
+| 列表、详情、原件 | `mail.inbox(address, { after, limit })`、`mail.message(id)`、`mail.download(id)`（返回 Response） |
+| 发信 | `mail.send({ from, to, subject, text })`、`mail.sendBatch(items)` |
+| 永久删除 | `mail.deleteMessage(id)`、`mail.deleteMailbox(address)` |
+| 其余接口 | `mail.request(path, { method, query, body, signal })` |
 
-## 2) 角色与权限模型
+客户端等待验证码先查一次，间隔从 1 秒逐步增加到 5 秒，遵守 429 的 Retry-After，默认 60 秒后中止。写入失败不会自动重试；超时先核对状态。HTTP 错误可读取 `error.status`、`error.retryAfter` 与 `error.data`。部分接口返回纯文本错误。
 
-系统的 `role` 主要有：
+## 取码、创建和注入
 
-- `admin`：管理员（其中“严格管理员 strictAdmin”= username 为 `ADMIN_NAME` 或 `__root__`）
-- `user`：普通用户（有邮箱配额，可管理自己绑定的邮箱）
-- `mailbox`：邮箱用户（只能访问自己的邮箱数据，且默认限制近 24 小时邮件）
-
-外部系统一般建议使用：Root Admin Override（`__root__`）或管理员登录态。
-
----
-
-## 3) CORS（如果你需要“跨域浏览器调用”）
-
-默认不主动放开跨域。若你需要在浏览器从其它站点调用本 Worker API：
-
-- `CORS_ORIGINS`：允许的 Origin 列表，逗号/空格分隔；也可设为 `*`
-  - 例：`CORS_ORIGINS="https://a.com, https://b.com"`
-  - 例：`CORS_ORIGINS="*"`（不建议与凭证一起使用）
-- `CORS_ALLOW_CREDENTIALS`：`true/false`（可选；为 `true` 时 **不能** 配合 `*`）
-
-> 你若采用 Root Token 外部调用，通常不需要跨域 Cookie（不需要 credentials）。
-
----
-
-## 4) 接口列表
-
-### 4.1 会话与登录
-
-#### `POST /api/login`
-
-请求体：`{ "username": "...", "password": "..." }`
-
-用户名和密码必须为字符串；用户名最多254位，登录密码最多1024位。密码首尾空格不会被删除。
-
-**Turnstile 人机验证（可选）**：
-
-- 当 Workers Secret 配置 `TURNSTILE_SECRET_KEY` 后，本接口会**强制**校验 Turnstile token（失败返回 `403`，纯文本）。
-- token 传递方式（任选其一）：
-  - JSON 字段：`cf-turnstile-response`（官方字段）/ `turnstileToken` / `captcha`
-  - Header：`CF-Turnstile-Response` / `X-Turnstile-Token`
-
-示例（Header 传 token）：
-
-```bash
-curl -X POST \
-  -H "Content-Type: application/json" \
-  -H "CF-Turnstile-Response: <TURNSTILE_TOKEN>" \
-  -d '{"username":"admin","password":"<ADMIN_PASSWORD>"}' \
-  https://your.domain/api/login
-```
-
-支持 3 种登录路径：
-
-- 管理员：`username == ADMIN_NAME` 且 `password == ADMIN_PASSWORD`
-- 普通用户：命中 `users` 表并通过 `password_hash` 校验
-- 邮箱用户：`username` 为邮箱地址且邮箱未过期、`can_login=1`，密码为邮箱地址或自定义密码（默认密码行为不变）
-
-成功返回（示例，字段随角色略有差异）：
+- `GET /api/public/api-key/info`：确认密钥，返回 `access: "admin" | "public"` 与能力列表。
+- `GET /api/public/domains` 或 `GET /api/domains`：`{"domains":["example.com"]}`。
+- `GET /api/public/code?mailbox=box%40example.com&after=123`：单地址取码。可省略 after。
+- `POST /api/public/extract-codes`：`{"addresses":["a@example.com","b@example.com"],"after":123}`，最多 50 个地址，返回数组。剔除空输入后保留顺序及重复项。
+- 每个地址仅在最新 **20** 封中取第一个非空验证码，同秒邮件按 ID 倒序。可选 after 是严格大于的邮件 ID 下界。不会返回第 21 封中的旧码。
 
 ```json
-{ "success": true, "role": "admin", "can_send": 1, "mailbox_limit": 9999 }
+{"address":"box@example.com","code":"482193","messageId":124,"receivedAt":"2026-12-28 08:03:19"}
 ```
 
-#### `POST /api/logout`
+邮箱不存在或没有新码时后三个字段均为 null。将代码视为字符串，保留前导零、字母与连字符。复用邮箱时，在触发下一次发码前记下最新邮件 ID，传给 after。
 
-清空会话 Cookie。
+| 方法与路径 | JSON 请求体 | 返回要点 |
+| --- | --- | --- |
+| POST /api/generate | `{"length":12,"prefix_mode":"random","expiry":"24h"}` | address、quota |
+| POST /api/create | `{"prefix":"name","domain":"example.com","expiry":"1h"}` | address、quota。占用 409，配额不足 429 |
+| POST /api/generate-bulk | `{"count":10,"prefix_mode":"name","random_domain":true,"expiry":"3d"}` | total、created、failed、successCount、failedCount、quota；须检查部分失败 |
+| POST /api/public/batch-create-emails | `{"count":5,"expiryDays":7}` | emails 数组含 address、createdAt、expiresAt；整批创建，1–20 个、1–30 天 |
+| POST /receive | `{"to":"box@example.com","from":"notify@example.net","subject":"验证码 482193","text":"…"}` | success；可另传 html。受信注入，非普通发信 |
 
-#### `GET /api/session`
+前三个创建接口的 quota 为写入后该用户的 `{used,limit}`。普通用户批量上限 50，管理员 100，配额在事务内约束。随机或人名模式 length 为 4–32；自定义前缀仅单个，1–64 位，字符限 a-z、0-9、点、下划线、连字符，不允许连续点或首尾点。domain 必须是配置域名，可用零起始 domainIndex。expiry 可用 1h、24h、3d、permanent；原始 HTTP 省略 expiry 为永久，网页与 Node 客户端默认 24h。
 
-返回当前会话解析后的信息（含 `strictAdmin` / 配额等）。Root Admin Override 也可调用。
+公开批量接口的可选 prefix 在多地址时最多 58 位，会追加 6 位随机后缀。使用管理密钥生成的地址绑定到配置的管理员，发件和置顶仍按绑定关系执行。使用受限公共密钥创建的地址没有管理员绑定。
 
-Cookie 会话有效期为24小时。已通过身份状态校验的成功 API 请求，在剩余有效期不超过6小时时会重新签发 Cookie；已过期令牌不会续期。Root Token 不换发 Cookie。用户删除、改名、停用，以及邮箱删除、过期、禁止登录，均会阻止该身份继续访问 API。
+## 邮件
 
----
+- `GET /api/emails?mailbox=…&limit=20&after=0`：数组项含 id、sender、subject、received_at、is_read、preview、verification_code。默认 20，最多 50；after 可选，只列出更大 ID。邮箱本人可省略 mailbox。轮询同一列表时把上次 ETag 作为 If-None-Match，列表与已读状态未变返回 304，无正文。切换身份、邮箱或筛选后丢弃旧 ETag。
+- `GET /api/emails/batch?ids=1,2,3`：最多 50 封元数据，按权限过滤。
+- `GET /api/email/:id`：正文 content、清洗后的 html_content、验证码及原件下载路径 download。打开后标为已读。R2 不可用时仅显示摘要。
+- `GET /api/email/:id/download`：原始 message/rfc822 流；`GET /api/email/:id/inline/:cid`：按内容 ID 读取内联资源。
+- `DELETE /api/email/:id`：永久删除单封邮件。会返回 deleted。
+- `DELETE /api/emails?mailbox=…`：永久清空该邮箱全部邮件，返回 deletedCount。原件引用经事务触发器排队，由 Cron 删除。
 
-### 4.2 域名
+## 邮箱管理
 
-#### `GET /api/domains`
+`GET /api/mailboxes` 支持 limit（默认 10，最多 100）、offset、q（地址模糊搜索）、domain、can_login（true/false）、created_by（创建者 ID）、creator（用户名部分匹配）。管理员返回 `{mailboxes,pagination}`。普通用户或管理员加 `scope=own` 返回自己的邮箱数组。每项含 email_count 和 expires_at（UTC，永久邮箱为 null）。邮箱数字 ID 与邮件 ID 不可混用。
 
-返回可用收件域名：
+| 操作 | 参数 |
+| --- | --- |
+| GET /api/user/quota | used、limit、isAdmin；严格管理员这里看到全站邮箱数 |
+| POST /api/mailboxes/pin?address=… | 切换自己绑定邮箱的置顶状态，无需正文 |
+| POST /api/mailboxes/remark | `{address,remark}`，最多 200 字 |
+| POST /api/mailboxes/toggle-login | `{address,can_login}`，布尔值或 0/1 |
+| POST /api/mailboxes/batch-toggle-login | `{addresses,can_login}`，最多 100 个地址 |
+| GET /api/mailboxes/password?address=… | is_default、recoverable、password；不可恢复为 null，切勿记录响应 |
+| POST /api/mailboxes/change-password | `{address,new_password}`，6–128 位 |
+| POST /api/mailboxes/reset-password?address=… | 恢复为地址本身，无需正文 |
+| DELETE /api/mailboxes?address=… | 管理员永久删除邮箱、全部绑定与邮件；普通用户解除绑定，最后一个用户解除时删除邮箱与邮件 |
+| POST /api/mailboxes/batch-delete | `{"ids":[1,2,3]}`，管理员永久删除 1–100 个不同数字 ID 对应的邮箱、邮件和全部绑定 |
+
+批量操作检查 success_count、fail_count 与 results 中每一项。不存在的 ID 单独标记失败。
+
+## 用户、权限与登录
+
+| 操作 | 参数 |
+| --- | --- |
+| GET /api/users | limit（1–100）、offset、sort=asc 或 desc；加 page 返回分页对象，scope=options 仅返回 ID 和用户名 |
+| POST /api/users | `{"username":"alice","name":"Alice","mailboxLimit":10,"can_send":false}`，可加 password；无密码不能正常登录 |
+| PATCH /api/users/:userId | 按需传 username、name、password、mailboxLimit、can_send、status（Active 或 Inactive） |
+| DELETE /api/users/:userId | 永久删除用户、专属邮箱及邮件，保留共享邮箱 |
+| GET /api/users/:userId/mailboxes | 读取绑定列表，普通用户只可读本人 |
+| POST /api/users/assign 或 /api/users/unassign | `{"username":"alice","address":"a@example.com"}`；解除关联不删除邮箱 |
+| POST /api/login | 浏览器登录：`{"username":"alice","password":"…"}`；用户名最多 254 位，密码最多 1024 位，保留密码首尾空格 |
+| GET /api/session | 身份、strictAdmin、发件授权及配额；管理密钥也可直接查询 |
+| POST /api/logout | 清除浏览器会话 Cookie |
+| PUT /api/mailbox/password | 仅邮箱本人会话：`{"currentPassword":"…","newPassword":"…"}` |
+
+创建或修改用户时，mailboxLimit 范围 0–999999；非空自定义密码为 6–128 位。布尔值用 true/false 或 1/0。启用 Turnstile 后，登录还须传 JSON 字段 `cf-turnstile-response` 或请求头 `CF-Turnstile-Response`。
+
+网页使用 `iding-session` Cookie，有效期 24 小时，在剩余不超过 6 小时且校验成功时续期。用户停用、改名、删除，以及邮箱被禁止登录、过期或删除后，旧身份不能再访问。邮箱本人仅能查看自己最近 24 小时的邮件。管理密钥调用不依赖会话，也不会换发 Cookie。
+
+## 发信
+
+部署方配置 `RESEND_API_KEY`，调用方仍只需要 Veil 的管理密钥，或有发件权限的用户会话。发件地址必须已绑定到当前用户。普通公共密钥不能发件。
 
 ```json
-{ "domains": ["a.com", "b.com"] }
+{"from":"owned@example.com","fromName":"Veil","to":"recipient@example.net","subject":"Hello","text":"Hello"}
 ```
 
----
-
-### 4.3 创建邮箱（外部系统最常用）
-
-#### `POST /api/generate`（随机/人名前缀）
-
-请求体（全部可选）：
-
-- `domain`: 指定域名，必须在 `/api/domains` 返回列表内；无效值返回400，省略时使用第一个域名
-- `prefix_mode`: `random` | `name`（默认 `random`）
-- `length`: 4-32的整数（默认12），不再静默截断小数或越界值
-- `expiry`: `1h` | `24h` | `3d` | `permanent`；省略或传 `null` 时永久，无效值返回400
-
-响应：
-
-```json
-{ "address": "xxxx@domain.com" }
-```
-
-> 真正的到期时间存储在 `mailboxes.expires_at`；创建接口不会自动生成仅供展示的1小时到期时间。
-
-#### `POST /api/generate-bulk`
-
-参数同 `/api/generate`，增加 `count`（必填正整数；普通用户最多50，管理员最多100）和 `random_domain`（布尔值或0/1）。自定义前缀不支持批量生成。无效数量返回400，不再静默压缩到上限。
-
-#### `POST /api/create`（自定义前缀）
-
-请求体：
-
-- `prefix`（或 `local`）：字符串，仅允许 `a-z0-9._-`，1-64位；不允许首尾点号或连续点号
-- `domain`：域名（可选）
-- `domainIndex`：域名索引（可选，`domain` 不传时生效）
-
-响应：`{ "address": "..." }`。`expiry` 规则同生成接口。
-
-常见错误：
-
-- `409`：邮箱已存在/被占用
-- `429`：达到邮箱上限（普通用户）
-
----
-
-### 4.4 邮箱列表与管理
-
-#### `GET /api/mailboxes`
-
-查询参数（可选）：
-
-- `limit`（默认 10，最大 50）
-- `offset`（默认 0）
-- `q`：模糊搜索（邮箱地址）
-- `domain`：按域名筛选（如 `example.com`）
-- `can_login`：`true|false`
-- `created_by`：创建者用户 ID（严格管理员可用）
-- `scope=own|mine|self`：严格管理员仅看自己绑定的邮箱
-
-返回：
-
-- 严格管理员且未 `scope=own`：`{ "mailboxes": [...] }`
-- 普通用户：直接返回数组 `[...]`
-
-邮箱项常见字段：
-
-- `address`：邮箱地址
-- `remark`：备注
-- `is_pinned`：是否置顶（用户级别）
-- `can_login`：是否允许邮箱登录
-- `password_is_default`：是否仍为默认密码
-- `email_count`：邮件数量
-
-#### `DELETE /api/mailboxes?address=<邮箱地址>`
-
-邮件记录删除时，R2 原件引用会在同一数据库事务中进入 `r2_delete_queue`；原件由 Cron 最终清理，失败保留队列供重试。此机制也覆盖单封删除、清空邮箱和用户删除。
-
-删除邮箱与其邮件。
-
-- 严格管理员：删除邮箱记录 + 所有消息 + 所有关联
-- 普通用户：解除自身绑定；若无其他用户绑定则一并删除邮箱与消息
-
-响应：
-
-```json
-{ "success": true, "deleted": true, "unassigned": false }
-```
-
-#### `POST /api/mailboxes/remark`（严格管理员）
-
-请求体：`{ "address": "a@b.com", "remark": "xxx" }`（备注最长 200）
-
-响应：`{ "success": true, "remark": "xxx" }`
-
-#### `POST /api/mailboxes/pin?address=<邮箱地址>`
-
-切换当前登录用户对该邮箱的置顶状态（用户级别）。
-
-响应示例：
-
-```json
-{ "success": true, "is_pinned": 1 }
-```
-
-#### `POST /api/mailboxes/toggle-login`（严格管理员）
-
-请求体：`{ "address": "a@b.com", "can_login": true }`
-
-#### `POST /api/mailboxes/batch-toggle-login`（严格管理员）
-
-请求体：`{ "addresses": ["a@b.com", "c@d.com"], "can_login": true }`
-
-#### `POST /api/mailboxes/change-password`（严格管理员）
-
-请求体：`{ "address": "a@b.com", "new_password": "******" }`（至少 6 位）
-
-#### `POST /api/mailboxes/reset-password?address=<邮箱地址>`（严格管理员）
-
-将该邮箱密码重置为默认密码（邮箱地址本身）。
-
-#### `PUT /api/mailbox/password`（邮箱用户）
-
-邮箱用户自助修改密码：
-
-请求体：`{ "currentPassword": "...", "newPassword": "......" }`
-
----
-
-### 4.5 收件箱 / 邮件（外部系统最常用）
-
-#### `GET /api/emails?mailbox=<邮箱地址>`
-
-查询参数：
-
-- `mailbox`（必填）
-- `limit`（可选，默认 20，最大 50）
-
-响应（数组）：包含 `verification_code`（验证码智能提取结果，可能为空）。
-
-```json
-[
-  {
-    "id": 1,
-    "sender": "x@y.com",
-    "subject": "...",
-    "received_at": "2026-01-01 00:00:00",
-    "preview": "...",
-    "verification_code": "123456"
-  }
-]
-```
-
-> 验证码提取为“尽力而为”：只在识别到验证码语境关键词时返回 4~8 位数字。
-
-#### `GET /api/email/:id`
-
-返回邮件详情：
-
-- `content`：从 R2 EML 解析的纯文本；原件不可用时仅提供邮件预览
-- `html_content`：从 R2 EML 解析并经过安全清洗的 HTML
-- `verification_code`：验证码（若命中）
-- `download`：若存在 R2 EML 对象，将提供 `/api/email/:id/download` 路径
-
-#### `GET /api/email/:id/download`
-
-从 R2 下载原始 EML，返回 `Content-Type: message/rfc822`。
-
-#### `GET /api/emails/batch?ids=1,2,3`
-
-批量查询邮件元数据（减少 N+1 请求），单次最多 50 封；邮件正文通过单封详情接口获取。
-
-#### `DELETE /api/email/:id`
-
-删除单封邮件。
-
-#### `DELETE /api/emails?mailbox=<邮箱地址>`
-
-清空指定邮箱的全部邮件：
-
-```json
-{ "success": true, "deletedCount": 5 }
-```
-
----
-
-### 4.6 配额
-
-#### `GET /api/user/quota`
-
-返回当前用户已用/上限；严格管理员返回系统邮箱总数：
-
-```json
-{ "used": 12, "limit": 100, "isAdmin": false }
-```
-
----
-
-### 4.7 用户管理（严格管理员）
-
-#### `GET /api/users`
-
-分页参数：`limit`（<=100），`offset`，`sort=asc|desc`
-
-#### `POST /api/users`
-
-请求体：`{ "username": "xxx", "password": "可选", "mailboxLimit": 10 }`
-
-`mailboxLimit` 为0-999999的整数，0表示不能继续创建邮箱；不再回退为10。提供的非空自定义密码必须为6-128位字符串，首尾空格保留。`can_send` 接受布尔值或0/1，`status` 接受 Active/Inactive。
-
-#### `PATCH /api/users/:userId`
-
-常用字段：`username?`、`password?`、`mailboxLimit?`、`can_send?`、`role?`
-
-#### `DELETE /api/users/:userId`
-
-#### `GET /api/users/:userId/mailboxes`
-
-#### `POST /api/users/assign`
-
-请求体：`{ "username": "xxx", "address": "a@b.com" }`
-
-#### `POST /api/users/unassign`
-
-请求体：`{ "username": "xxx", "address": "a@b.com" }`
-
----
-
-### 4.8 发件（Resend，可选）
-
-需要配置 `RESEND_API_KEY`，且用户具备发件权限（严格管理员默认允许，普通用户需 `can_send=1`）。
-
-#### `POST /api/send`
-
-请求体示例：
-
-```json
-{
-  "from": "a@yourdomain.com",
-  "to": "b@example.com",
-  "subject": "Hi",
-  "html": "<p>Hello</p>",
-  "text": "Hello"
-}
-```
-
-响应：`{ "success": true, "id": "<resend_id>" }`
-
-#### `POST /api/send/batch`
-
-请求体：数组（每项同 `/api/send`）。
-
-#### `GET /api/sent?from=<发件人邮箱地址>`
-
-#### `GET /api/sent/:id`
-
-#### `DELETE /api/sent/:id`
-
-#### `GET /api/send/:id` / `PATCH /api/send/:id` / `POST /api/send/:id/cancel`
-
-用于查询/更新/取消 Resend 侧的邮件发送记录。
-
----
-
-## 5) 邮件注入回调（`POST /receive`）
-
-用于把外部系统的邮件内容"推"进 Veil（可选；如果你走 Cloudflare Email Routing 的 `email` 事件则不需要此接口）。
-
-### 鉴权（可选，但强烈建议）
-
-- 若设置 `RECEIVE_TOKEN`，需满足以下任一方式：
-  - `Authorization: Bearer <RECEIVE_TOKEN>`
-  - `X-Receive-Token: <RECEIVE_TOKEN>`
-- 未设置 `RECEIVE_TOKEN`：不做鉴权（任何人都可以调用）
-
-### 请求体
-
-`application/json`：
-
-```json
-{
-  "to": "a@your.domain",
-  "from": "b@example.com",
-  "subject": "Hi",
-  "text": "plain text",
-  "html": "<p>html</p>"
-}
-```
-
-说明：
-
-- `to`：必填，收件人地址（系统会从中提取邮箱地址并写入对应收件箱）
-- `from` / `subject` / `text` / `html`：可选；未提供时会使用默认值/空字符串
-
-### 响应
-
-成功：`{ "success": true }`
-
-常见错误：
-
-- `401 Unauthorized`：配置了 `RECEIVE_TOKEN` 但未通过校验
-- `500`：处理失败（可能为无效 `to`、数据库/R2 异常等）
-
----
-
-## 6) 过期策略与 Soft-TTL
-
-### A. `expires_at`（到期删除）+ Cron 清理
-
-- 仅当 `mailboxes.expires_at` 不为空且 <= 当前时间时，清理任务才会删除该邮箱（同时删除消息记录与 R2 EML）。
-- Cron 由 `wrangler.toml` 的 `[triggers].crons` 配置；默认 `0 */6 * * *`（每 6 小时）。
-- 清理逻辑：Worker `scheduled` -> `src/ttlCleanup.js`。
-- 可选运行参数：
-  - `CLEANUP_MAX_RUNTIME_MS`（默认 25000）
-  - `CLEANUP_MAILBOX_BATCH_SIZE`（默认 50）
-  - `CLEANUP_MESSAGE_BATCH_SIZE`（默认 200）
-
-### B. Soft-TTL 自动创建（收件兜底）
-
-- 场景：邮件到达时邮箱尚不存在。
-- 行为：Email Routing 的 `email` 事件会尝试自动创建邮箱，并设置 `expires_at = now + SOFT_TTL_AUTO_HOURS`（默认 24 小时）。
-- 若该邮箱曾存在但已过期：会拒收/丢弃该邮件（防止"过期邮箱被再次激活"）。
-- 配置：`SOFT_TTL_AUTO_HOURS`（小时，>0 才生效）
-
-> 备注：`POST /receive` 走的是 `getOrCreateMailboxId`，默认不会写 `expires_at`；因此更应通过 `RECEIVE_TOKEN` 做访问控制。
-
-### 输入校验补充
-
-除批量发信外，需要 JSON 请求体的写接口仅接受对象，不接受数组、`null` 或标量。`/api/send/batch` 保持对象数组请求体，并增加1-100项的数量校验；重置密码、置顶和取消发信接口保留无请求体调用。
-
-公开批量创建接口的 `count` 为1-20整数、`expiryDays` 为1-30整数；无效域名或前缀返回400。单个自定义前缀最多64位；批量添加6位随机后缀时原前缀最多58位。
+- `POST /api/send`：上述对象，可传 html。成功返回 success 和 Resend id。
+- `POST /api/send/batch`：同样的对象组成 1–100 项数组。按域名选择服务器密钥，回执按输入顺序返回。部分组未获回执时返回 207 和 success:false，全部未获回执为 502。核对 result 中每项的 id 或 error 后再决定是否重试，避免重复发送。
+- `GET /api/sent?from=…` 列出发件记录；`GET /api/sent/:id`、`DELETE /api/sent/:id` 用本地数字 ID 查询或删除记录。删除本地记录不会撤回邮件。
+- `GET /api/send/:id`、`PATCH /api/send/:id`、`POST /api/send/:id/cancel` 使用 Resend ID。更新计划发送时间传 `scheduledAt`，取消无需请求体。
+
+## 其他配置
+
+- `PUBLIC_API_KEY` 可选，仅限上述 `/api/public/*`，用 Bearer 或 X-API-Key。知道邮箱地址即可读取该地址的验证码，因此也须保密。不能用此密钥读取正文、注入或管理用户。
+- `RECEIVE_TOKEN` 可选，只用于独立的 `POST /receive` 回调，通过 Bearer 或 X-Receive-Token 提交。管理密钥也可直接注入。公网未配置二者时拒绝注入；仅 localhost 且均未配置时允许无令牌调试。
+- Email Routing 只投递到已有且未到期的邮箱。R2 归档失败仍会保存摘要与验证码。受信注入接口会为不存在的地址创建未绑定、无到期时间的邮箱，R2 归档失败返回 500。需要有效期时先调创建接口。
+- 默认不开放跨域。跨站 Cookie 使用 `CORS_ORIGINS` 指定精确 Origin 列表（逗号分隔），配置 `CORS_ALLOW_CREDENTIALS=true`；不要用通配 Origin。
+- `GET /api/health` 无需登录，返回服务与配置状态。限流返回 429 和 Retry-After；客户端应在指定时间之后再试。

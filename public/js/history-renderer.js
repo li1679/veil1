@@ -1,6 +1,17 @@
 import { escapeHtml } from './common-html.js';
 import { renderUiState } from './ui-state.js';
 
+export function bindHistoryActions(container, actions) {
+    container.addEventListener('click', event => {
+        const element = event.target.closest('[data-action]');
+        if (!element || !container.contains(element)) return;
+        const { action, email, id } = element.dataset;
+        if (action === 'restore-email') actions.restoreEmail(email);
+        else if (action === 'toggle-pin') actions.togglePin(id);
+        else if (action === 'delete-history') actions.confirmDeleteHistory(id);
+    });
+}
+
 export function renderHistoryLoading() {
     return renderUiState({ icon: 'ph ph-spinner spinning', title: '加载中...', tone: 'loading', compact: true });
 }

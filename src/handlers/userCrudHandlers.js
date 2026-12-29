@@ -37,9 +37,7 @@ export async function handleRealCreateUser(ctx, body) {
     const payload = body ?? await ctx.readJsonBody();
     const validation = await buildCreateUserPayload(ctx, payload);
     if (validation instanceof Response) return validation;
-    const created = await createUser(ctx.db, validation);
-    if (payload.can_send !== undefined && readBoolean(payload.can_send, 'can_send')) await updateUser(ctx.db, created.id, { can_send: 1 });
-    return Response.json(await loadUserById(ctx.db, created.id) || created);
+    return Response.json(await createUser(ctx.db, validation));
   } catch (e) {
     if (e instanceof RequestValidationError) return new Response(e.message, { status: 400 });
     return mapUniqueConstraintError(e?.message || e, '创建失败');
@@ -57,6 +55,7 @@ async function buildCreateUserPayload(ctx, payload) {
     username,
     name: normalizeDisplayName(payload.name, username),
     passwordHash,
+    canSend: payload.can_send === undefined ? false : readBoolean(payload.can_send, 'can_send'),
     role: 'user',
     mailboxLimit: Number(payload.mailboxLimit ?? 10),
     status: normalizeUserStatus(payload.status)

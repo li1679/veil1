@@ -5,11 +5,12 @@ export const authAPI = {
         return request('/api/session', options);
     },
 
-    async login(username, password) {
+    async login(username, password, { turnstileToken, onResponse } = {}) {
         return request('/api/login', {
             method: 'POST',
             timeoutMs: 15000,
-            body: JSON.stringify({ username, password }),
+            onResponse,
+            body: JSON.stringify({ username, password, turnstileToken }),
         });
     },
 

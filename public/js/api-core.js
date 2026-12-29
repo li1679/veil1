@@ -9,9 +9,9 @@ export class ApiError extends Error {
     }
 }
 
-/** @param {string} url @param {RequestInit & {timeoutMs?: number}} options */
+/** @param {string} url @param {RequestInit & {timeoutMs?: number, conditional?: boolean, onResponse?: (response: Response) => void}} options */
 export async function request(url, options = {}) {
-    const { timeoutMs = options.method && options.method !== 'GET' ? 60000 : 20000, ...fetchOptions } = options;
+    const { timeoutMs = options.method && options.method !== 'GET' ? 60000 : 20000, conditional = false, onResponse, ...fetchOptions } = options;
     const headers = new Headers(fetchOptions.headers);
     if (fetchOptions.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     const controller = new AbortController();
@@ -22,13 +22,15 @@ export async function request(url, options = {}) {
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
         const response = await fetch(`${API_BASE}${url}`, { credentials: 'include', ...fetchOptions, headers, signal: controller.signal });
+        onResponse?.(response);
+        if (conditional && response.status === 304) return { unchanged: true };
         const isJson = response.headers.get('content-type')?.includes('application/json');
         const data = isJson ? await response.json() : await response.text();
         if (!response.ok) {
             const retryAfter = Number(response.headers.get('Retry-After')) || 0;
             throw new ApiError((isJson ? data?.error || data?.message : data) || `HTTP ${response.status}`, response.status, retryAfter);
         }
-        return data;
+        return conditional ? { data, etag: response.headers.get('etag') } : data;
     } catch (error) {
         if (timedOut && !options.signal?.aborted) throw new ApiError('请求超时，请重试；写操作请先确认是否已完成', 0);
         throw error;

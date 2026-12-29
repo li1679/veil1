@@ -41,7 +41,7 @@ export function selectApiKeyForDomain(fromEmail, resendConfig) {
   if (!fromEmail) return '';
 
   // 如果resendConfig是字符串且不包含等号，说明是单一API密钥
-  if (typeof resendConfig === 'string' && !resendConfig.includes('=')) {
+  if (typeof resendConfig === 'string' && !resendConfig.includes('=') && !resendConfig.trim().startsWith('{')) {
     return resendConfig;
   }
 
@@ -57,7 +57,7 @@ export function selectApiKeyForDomain(fromEmail, resendConfig) {
   const domain = emailMatch[1].toLowerCase().trim();
   
   // 查找匹配的API密钥
-  return config[domain] || '';
+  return Object.hasOwn(config, domain) && typeof config[domain] === 'string' ? config[domain] : '';
 }
 
 /**
@@ -69,7 +69,7 @@ export function getConfiguredDomains(resendConfig) {
   if (!resendConfig) return [];
 
   // 如果resendConfig是字符串且不包含等号，说明是单一API密钥，无法确定域名
-  if (typeof resendConfig === 'string' && !resendConfig.includes('=')) {
+  if (typeof resendConfig === 'string' && !resendConfig.includes('=') && !resendConfig.trim().startsWith('{')) {
     return [];
   }
 
@@ -183,46 +183,28 @@ export async function sendBatchWithAutoResend(resendConfig, payloads) {
     return [];
   }
 
-  // 按域名分组邮件
-  const groupedByDomain = {};
-  for (const payload of payloads) {
-    const apiKey = selectApiKeyForDomain(payload.from, resendConfig);
-    if (!apiKey) {
-      throw new Error(`未找到域名对应的API密钥: ${payload.from}`);
-    }
-    
-    if (!groupedByDomain[apiKey]) {
-      groupedByDomain[apiKey] = [];
-    }
-    groupedByDomain[apiKey].push(payload);
-  }
-
-  // 并行发送各组邮件
-  const results = [];
-  const promises = Object.entries(groupedByDomain).map(async ([apiKey, groupPayloads]) => {
-    try {
-      const batchResult = await sendBatchWithResend(apiKey, groupPayloads);
-      return { success: true, apiKey, results: batchResult };
-    } catch (error) {
-      return { success: false, apiKey, error: error.message };
-    }
+  // Resolve every route before dispatch and put each receipt back in input order.
+  const groups = new Map();
+  payloads.forEach((payload, index) => {
+    const key = selectApiKeyForDomain(payload.from, resendConfig);
+    if (!key) throw new Error('未配置发件域名');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ payload, index });
   });
-
-  const batchResults = await Promise.all(promises);
-  
-  // 收集结果
-  for (const batchResult of batchResults) {
-    if (batchResult.success) {
-      if (Array.isArray(batchResult.results)) {
-        results.push(...batchResult.results);
-      } else {
-        results.push(batchResult.results);
+  const results = new Array(payloads.length);
+  await Promise.all([...groups].map(async ([key, entries]) => {
+    try {
+      const response = await sendBatchWithResend(key, entries.map(entry => entry.payload));
+      const receipts = Array.isArray(response) ? response : response.data;
+      if (!Array.isArray(receipts) || receipts.length !== entries.length || receipts.some(row => !row?.id)) {
+        throw new Error('Incomplete receipts');
       }
-    } else {
-      throw new Error(`批量发送失败 (API密钥: ${batchResult.apiKey}): ${batchResult.error}`);
+      entries.forEach(({ index }, i) => { results[index] = receipts[i]; });
+    } catch {
+      // Preserve successful groups; never expose provider credentials in errors.
+      entries.forEach(({ index }) => { results[index] = { error: '未获得发件回执，重试前请先核对发送状态' }; });
     }
-  }
-
+  }));
   return results;
 }
 

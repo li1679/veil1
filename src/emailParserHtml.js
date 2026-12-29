@@ -11,7 +11,7 @@ const HTML_ESCAPE = Object.freeze({
 
 export function guessHtmlFromRaw(raw) {
   const source = String(raw || '');
-  if (!source) return '';
+  if (!source.includes('</')) return '';
   const fullDocument = findFullHtmlDocument(source);
   if (fullDocument) return fullDocument;
   const bodyMatch = source.match(/<body[\s\S]*?<\/body>/i);

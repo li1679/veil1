@@ -4,11 +4,11 @@ import { renderAllMailboxesView, renderEmailPagination } from './admin-mailbox-t
 import { createMailboxViewerController } from './admin-mailbox-viewer.js';
 import { registerMailboxEditors } from './admin-mailbox-editors.js';
 import { getAvailableDomains, resetEmailPage } from './admin-utils.js';
-import { runExclusive, updateBatchProgress } from './async-actions.js';
+import { runExclusive } from './async-actions.js';
 import { renderUiState } from './ui-state.js';
 
 export const createAdminMailboxController = ({ state, deps, domainSelector, inbox, home }) => {
-    const { adminMailboxAPI, showToast, openIOSAlert, animateDelete, animateBatchDelete } = deps;
+    const { adminMailboxAPI, showToast, openIOSAlert, animateDelete } = deps;
     createMailboxViewerController({ state, deps, inbox });
 
     async function loadAllMailboxes() {
@@ -28,7 +28,8 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
             renderDomainFilter();
         } catch (error) {
             if (error?.name === 'AbortError') return;
-            document.getElementById('emailListBody').innerHTML = renderUiState({ title: error.message || '加载邮箱失败', description: '更改筛选条件后重试', tone: 'error' });
+            document.getElementById('emailListBody').innerHTML = renderUiState({ title: error.message || '加载邮箱失败', tone: 'error' })
+                + '<button class="text-button retry-table" data-command-click="filterAllEmails">重试</button>';
         } finally {
             if (requestSeq === state.allMailboxesLoadSeq) document.getElementById('emailListBody').setAttribute('aria-busy', 'false');
         }
@@ -42,7 +43,7 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
     function readMailboxFilters() {
         return {
             domain: document.getElementById('domainFilter')?.value || '',
-            created_by: document.getElementById('userFilter')?.value || '',
+            created_by: document.getElementById('userFilter').value,
             search: document.getElementById('emailSearchInput')?.value || '',
             limit: state.allMailboxesPageState.limit,
             page: state.allMailboxesPageState.page,
@@ -68,6 +69,20 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
 
     function renderAllMailboxes() {
         renderAllMailboxesView({ state, deps, updateEmailBatchBar });
+    }
+
+    let filterRevision = 0;
+    async function loadUserFilter() {
+        const revision = ++filterRevision;
+        try {
+            const users = await deps.userAPI.getUserOptions();
+            if (revision !== filterRevision) return;
+            const select = document.getElementById('userFilter');
+            const current = select.value;
+            const options = users.map(user => new Option(user.username, String(user.id), false, String(user.id) === current));
+            select.replaceChildren(new Option('全部用户', ''), ...options);
+            if (select.value !== current) actions.filterAllEmails();
+        } catch (error) { showToast(error.message || '加载用户筛选失败'); }
     }
 
     function syncEmailPageState(pagination = null) {
@@ -157,24 +172,16 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
     }
 
     function toggleSelectAllEmails() {
-        const checkbox = document.getElementById('selectAllEmailsCheckbox');
         if (state.selectedEmailIds.size === state.allMailboxes.length && state.allMailboxes.length > 0) {
             state.selectedEmailIds.clear();
-            checkbox.classList.remove('checked');
-            checkbox.setAttribute('aria-checked', 'false');
         } else {
             state.allMailboxes.forEach((mailbox) => state.selectedEmailIds.add(mailbox.id));
-            checkbox.classList.add('checked');
-            checkbox.setAttribute('aria-checked', 'true');
         }
         renderAllMailboxes();
     }
 
     function cancelEmailSelection() {
         state.selectedEmailIds.clear();
-        const checkbox = document.getElementById('selectAllEmailsCheckbox');
-        checkbox.classList.remove('checked');
-        checkbox.setAttribute('aria-checked', 'false');
         renderAllMailboxes();
     }
 
@@ -193,7 +200,7 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
 
     function deleteSingleMailbox(id) {
         const target = state.allMailboxes.find((item) => item.id === id);
-        openIOSAlert('删除邮箱', '确定要删除此邮箱吗？此操作无法撤销。', async () => removeSingleMailbox(id, target?.address || ''));
+        openIOSAlert('删除邮箱？', (target?.address || '此邮箱') + ' 及全部邮件将永久删除，所有用户都将失去访问权限。', () => removeSingleMailbox(id, target?.address || ''));
     }
 
     async function removeSingleMailbox(id, targetAddress) {
@@ -222,13 +229,13 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
     function batchDeleteEmails() {
         const count = state.selectedEmailIds.size;
         if (count === 0) return;
-        openIOSAlert('批量删除', `确定删除选中的 ${count} 个邮箱吗？`, async () => removeSelectedMailboxes(count));
+        openIOSAlert(`删除 ${count} 个邮箱？`, '这些邮箱及全部邮件将永久删除，所有用户都将失去访问权限。', () => removeSelectedMailboxes(count));
     }
 
     async function removeSelectedMailboxes(count) {
         try {
             const ids = Array.from(state.selectedEmailIds);
-            const result = await adminMailboxAPI.batchDelete(ids, { onProgress: updateBatchProgress });
+            const result = await adminMailboxAPI.batchDelete(ids);
             const succeeded = result.results.filter((item) => item.success).map((item) => item.id);
             const successfulAddresses = succeeded.map((id) => state.allMailboxes.find((item) => item.id === id)?.address).filter(Boolean);
             finalizeMailboxRemoval(succeeded);
@@ -246,12 +253,15 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
             const ids = Array.from(state.selectedEmailIds);
             const result = await adminMailboxAPI.batchUpdateLogin(ids, allow);
             const succeeded = new Set(result.results.filter((item) => item.success).map((item) => item.address));
-            state.allMailboxes.forEach((mailbox) => { if (succeeded.has(mailbox.address)) mailbox.is_login_allowed = allow; });
+            for (const mailbox of state.allMailboxes) {
+                if (!succeeded.has(mailbox.address)) continue;
+                mailbox.is_login_allowed = allow;
+                state.selectedEmailIds.delete(mailbox.id);
+            }
             renderAllMailboxes();
             showToast(result.fail_count > 0
                 ? `已更新 ${result.success_count} 个，失败 ${result.fail_count} 个`
                 : (allow ? `已允许 ${result.success_count} 个邮箱登录` : `已禁止 ${result.success_count} 个邮箱登录`));
-            cancelEmailSelection();
         } catch (error) {
             showToast(error.message || '操作失败');
         }
@@ -259,5 +269,5 @@ export const createAdminMailboxController = ({ state, deps, domainSelector, inbo
 
     registerActions();
     registerMailboxEditors({ state, deps, loadAllMailboxes, renderAllMailboxes });
-    return { loadAllMailboxes, renderAllMailboxes, renderDomainFilter };
+    return { loadAllMailboxes, loadUserFilter, renderAllMailboxes, renderDomainFilter };
 };

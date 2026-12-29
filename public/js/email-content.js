@@ -6,8 +6,11 @@ export function looksLikeHtml(value) {
 
 function decodeHtmlEntities(value) {
     return String(value || '')
-        .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-        .replace(/&#(\d+);/g, (_, num) => String.fromCodePoint(parseInt(num, 10)))
+        .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, decimal) => {
+            const point = hex ? parseInt(hex, 16) : Number(decimal);
+            return point <= 0x10ffff && !(point >= 0xd800 && point <= 0xdfff)
+                ? String.fromCodePoint(point) : '\ufffd';
+        })
         .replace(/&nbsp;/gi, ' ')
         .replace(/&amp;/gi, '&')
         .replace(/&lt;/gi, '<')

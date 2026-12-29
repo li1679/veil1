@@ -1,7 +1,8 @@
 import { extractEmail } from '../commonUtils.js';
 import { sanitizeEmailHtml } from '../htmlSanitizer.js';
 import { buildMockEmailDetail } from '../mockData.js';
-import { getMailboxTimeWindow, loadParsedEmailFromR2, rewriteInlineCidUrls } from './emailUtils.js';
+import { getMailboxTimeWindow, rewriteInlineCidUrls } from './emailUtils.js';
+import { loadParsedEmailFromR2 } from '../emailMimeArchive.js';
 
 export async function handleEmailDetail(ctx) {
   const emailId = ctx.path.split('/')[3];
@@ -12,8 +13,11 @@ export async function handleEmailDetail(ctx) {
     if (access) return access;
     const row = await loadMessageDetailRow(ctx, emailId);
     if (row instanceof Response) return row;
-    await ctx.db.prepare('UPDATE messages SET is_read = 1 WHERE id = ?').bind(emailId).run();
-    return Response.json(await buildDetailResponse(ctx, emailId, row));
+    const [detail] = await Promise.all([
+      buildDetailResponse(ctx, emailId, row),
+      row.is_read ? null : ctx.db.prepare('UPDATE messages SET is_read = 1 WHERE id = ? AND is_read = 0').bind(emailId).run(),
+    ]);
+    return Response.json(detail);
   } catch (error) {
     console.error('查询邮件详情失败:', error);
     return new Response('查询邮件详情失败', { status: 500 });

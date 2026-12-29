@@ -5,7 +5,7 @@ const OVERLAYS = `
     <div class="sheet-header">
       <button class="sheet-btn" data-command-click="closeSendModal">取消</button>
       <div class="sheet-title">新邮件</div>
-      <button class="sheet-btn send" id="sendBtn" data-command-click="doSendEmail" disabled>发送</button>
+      <button class="sheet-btn send" id="sendBtn" data-command-click="confirmSendEmail" disabled>发送</button>
     </div>
     <div class="sheet-body">
       <div class="compose-field"><label class="compose-label" for="senderNameInput">发件名称</label><input class="compose-input" id="senderNameInput" placeholder="例如：Veil" data-command-input="checkComposeInput"></div>
@@ -29,7 +29,7 @@ const OVERLAYS = `
     <div class="mail-detail-body" id="mailDetailBody"></div>
   </div>
 </div>
-<div class="modal-overlay" id="iosAlertModal" aria-hidden="true" aria-labelledby="iosAlertTitle">
+<div class="modal-overlay" id="iosAlertModal" aria-hidden="true" aria-labelledby="iosAlertTitle" aria-describedby="iosAlertDesc">
   <div class="ios-alert-box">
     <div class="ios-alert-content"><h3 id="iosAlertTitle" class="ios-alert-title">确认操作</h3><p id="iosAlertDesc" class="ios-alert-desc">确定要继续吗？</p></div>
     <div class="ios-alert-buttons"><button class="ios-alert-btn cancel">取消</button><button id="iosAlertConfirmBtn" class="ios-alert-btn destruct">确定</button></div>

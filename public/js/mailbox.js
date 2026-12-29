@@ -4,11 +4,11 @@ import { actions } from './page-actions.js';
  * 只能查看分配的邮箱收件箱
  */
 
-import { mailboxUserAPI } from './api.js';
+import { mailboxUserAPI } from './api-mailbox-user.js';
 import { requireMailboxUser, logout, canSend } from './auth.js';
 import { copyText, initCommon, reportPageError } from './common.js';
 import { createInboxController } from './inbox.js';
-import { createComposeController } from './compose.js';
+import { createComposeController, setSendPermission } from './compose.js';
 import { mountSharedOverlays } from './shared-overlays.js';
 mountSharedOverlays();
 
@@ -60,19 +60,14 @@ function updateUI() {
         addressEl.textContent = mailboxAddress || '未知邮箱';
     }
 
-    const sendBtn = document.getElementById('sendMailBtn');
-    if (sendBtn) {
-        sendBtn.classList.toggle('is-allowed', canSend(currentUser));
-    }
+    setSendPermission(document.getElementById('sendMailBtn'), canSend(currentUser));
 }
 
 // ============================================
 // 页面专有函数
 // ============================================
-actions.copyMailbox = function() {
-    if (mailboxAddress) {
-        copyText(mailboxAddress);
-    }
+actions.copyMailbox = async function() {
+    if (mailboxAddress && await copyText(mailboxAddress)) inbox.prioritize();
 };
 
 actions.handleLogout = function() {

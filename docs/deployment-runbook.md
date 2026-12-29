@@ -1,80 +1,68 @@
-# Veil 全新部署运行手册
+# Veil 全新部署
 
-本源码以 `veil1` 的 2026-05-22 版本为基础，只支持全新实例。使用空 D1 数据库，不提供旧版本数据库迁移、旧邮件正文字段读取或旧 SHA-256 密码验证。
+使用空 D1、专用 R2 桶和可配置邮件路由的域名。不要把旧实例 D1 直接绑定到此版本。
 
-## 发布前配置
+## 1. 资源和密钥
 
-在可登录的 Cloudflare 账号中创建新的 Worker、D1 数据库和 R2 存储桶，绑定：
+保留 [wrangler.toml](../wrangler.toml) 中的绑定名称、构建命令、定时任务与 Durable Objects migration：
 
-- `TEMP_MAIL_DB`：D1 数据库。
-- `MAIL_EML`：R2 存储桶，保存 EML 原件。
-- `ASSETS`：`public/` 静态资源，由 `wrangler.toml` 配置。
-- `SECURITY_RATE_LIMITER`：Durable Object 命名空间，由 `wrangler.toml` 的绑定和 `security-rate-limiter-v1` migration 自动创建。
+| 名称 | 内容 |
+| --- | --- |
+| TEMP_MAIL_DB | D1，邮箱、消息、用户、用户邮箱关联、发件记录、原件删除队列 |
+| MAIL_EML | R2，保存完整 EML |
+| ASSETS | public/ 静态资源 |
+| SECURITY_RATE_LIMITER | Durable Object，生产共享限流计数；仅 localhost 可用内存替代 |
 
-在 `wrangler.toml` 设置新 Worker 的名称，并填写新账号的 D1 `database_id` 和 R2 `bucket_name`。不要复用旧账号的资源标识。
+必填 Secrets：`MAIL_DOMAIN`（多域名用逗号分隔）、`ADMIN_PASSWORD`、`JWT_TOKEN`（独立随机会话签名密钥）。管理员名由 `ADMIN_NAME` 设置，默认 admin。
 
-在 Cloudflare Dashboard 或通过 `wrangler secret` 配置：
+脚本操作全套业务另设一个随机的 `ROOT_ADMIN_TOKEN`。只在可信后端持有。前端使用 Cookie；不要把此密钥放在 public/、URL、截图、脚本仓库或第三方服务中。不要将其与 JWT_TOKEN、管理员密码或其他用途的密钥复用。
 
-- `MAIL_DOMAIN`：接收邮件的域名，可用逗号分隔多个域名。
-- `ADMIN_PASSWORD`：管理员登录密码。
-- `JWT_TOKEN`：会话签名密钥。
-- `ROOT_ADMIN_TOKEN`：外部管理接口令牌，需要使用时单独配置，不复用 `JWT_TOKEN`。
-- `PUBLIC_API_KEY`：需要脚本接口时配置。
-- `RECEIVE_TOKEN`：需要 `/receive` 注入接口时配置。
-- `MAILBOX_PASSWORD_KEY`：可选，用于加密保存邮箱密码；不设置时使用 `JWT_TOKEN`。
+可选：
 
-日志采集默认启用。敏感入口限流默认启用，排障时可暂设 `SECURITY_RATE_LIMIT_DISABLED=true`，结束后删除。不要将真实密码或密钥写入源码。
+- `PUBLIC_API_KEY`：仅授予公共取码、创建和域名查询能力；`RECEIVE_TOKEN`：只授予第三方注入能力。自己使用管理密钥时不需要配置这两项。
+- `RESEND_API_KEY`：发件服务。使用单一密钥、逗号分隔 `domain=key` 或 JSON 域名映射，详见 [发件配置](resend.md)。
+- `MAILBOX_PASSWORD_KEY`：邮箱密码展示所用的加密密钥；未设置时使用 JWT_TOKEN。已保存的密码需同一加密密钥才能恢复。
+- 如开启人机验证，同时配置 `TURNSTILE_SITE_KEY`（公开站点标识）和 `TURNSTILE_SECRET_KEY`（私密校验密钥）。登录页收到公开标识后才按需加载 [Cloudflare Turnstile](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/)。未启用时不请求第三方脚本。
 
-生产限流按客户端 IP 和入口类别在 Durable Object 中共享计数，跨 Worker isolate 与区域生效。计数窗口到期后由 alarm 清理。部署时必须包含新增的 Durable Object 导出、绑定和 migration；仅上传静态文件或遗漏绑定会使敏感入口返回 `503`，不会静默退回单实例限流。只有 localhost 且未配置绑定时使用内存计数。Durable Object 会增加请求和存储用量，请按 Cloudflare 当前套餐确认额度。
+## 2. 部署方式二选一
 
-## 初始化与部署
+### GitHub Actions
 
-在 `veil` 目录中执行。下面命令是部署说明，不代表源码整理时已经执行。
+使用仓库中的 `.github/workflows/deploy.yml`，保持 Worker 名为 veil。设置 GitHub Secrets：`CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID`、`VEIL_ADMIN_PASSWORD`、`VEIL_ROOT_ADMIN_TOKEN`；仓库变量 `VEIL_MAIL_DOMAINS` 填写收件域名。工作流初次部署会生成会话签名密钥。后续部署若保留 VEIL_ROOT_ADMIN_TOKEN，会把它同步为 Worker 的 ROOT_ADMIN_TOKEN；请在 GitHub 中轮换，避免不同部署源覆盖。
+
+工作流支持从 `main` 手动运行。推送到 `main` 时，若改动涉及 `src/`、`public/`、`rust/email-mime/`、`wrangler.toml` 或部署工作流本身，也会自动部署。**已有线上实例时，先确认目标 Worker 和空 D1 的绑定，再触发发布。** 工作流先编译 Rust 并检查邮件核心和 API，再由 Wrangler 部署。若账号不支持自动创建资源，先在控制台建立并把 database_id 和 bucket_name 填入配置。所用 API Token 需有相关资源的部署权限。
+
+### 本机 Wrangler
+
+在包含 wrangler.toml 的目录下执行。准备 Rust stable（支持 Edition 2024）、Wrangler 及已登录的 Cloudflare 账号。
 
 ```bash
+rustup target add wasm32-unknown-unknown
 wrangler login
 wrangler d1 create veil_db
 wrangler r2 bucket create mail-eml
-# 将创建结果填写到 wrangler.toml，再初始化远端数据库
-wrangler d1 execute veil_db --remote --file=./d1-init.sql
-# 先安装 Rust stable。Wrangler 会自动编译 MIME 解析 Wasm 模块。
-rustup target add wasm32-unknown-unknown
+```
+
+把 D1 的 database_id 与 R2 的 bucket_name 填在对应绑定下。用 Dashboard 或 Wrangler 在目标 Worker 配置上面的 Secrets。项目不附带生产密钥。已配置 Worker 时可交互式录入：
+
+```bash
+wrangler secret put MAIL_DOMAIN
+wrangler secret put ADMIN_PASSWORD
+wrangler secret put JWT_TOKEN
+wrangler secret put ROOT_ADMIN_TOKEN
 wrangler deploy
 ```
 
-也可以在 Dashboard 中创建并绑定上述资源。`d1-init.sql` 是唯一的手动初始化脚本；Worker 首次运行也会创建当前结构的空表并校验必要字段，但不会修补旧表或搬运历史数据。
+首次部署也可以用 [Wrangler 的 --secrets-file](https://developers.cloudflare.com/workers/configuration/secrets/) 一次传入配置，使用本机私有 JSON，不要将密钥文件提交至仓库。当前 wrangler.toml 声明了 secrets.required，本地开发时若要读取 .dev.vars 中的可选密钥，需使用不含 secrets.required 的本地专用配置。
 
-## 邮件路由与健康检查
+空库首次请求时批量建表。也可在首次请求前手动执行 `wrangler d1 execute veil_db --remote --file=./d1-init.sql`。结构定义来自 [databaseSchema.js](../src/databaseSchema.js)，已有同名但定义不同的表或索引会使初始化失败。
 
-在 Cloudflare 域名的 Email Routing 中启用邮件路由，并将 Catch-all 目标设为新 Worker。
+## 3. 接收邮件与核验
 
-```bash
-curl https://<你的域名>/api/health
-```
+在 Cloudflare 域名的 Email Routing 中启用邮件路由，将 Catch-all 指向新 Worker。确认 `GET /api/health` 返回 ok:true，使用管理密钥请求 `GET /api/public/api-key/info` 确认 access:admin。用 [API 快速示例](api.md) 创建邮箱，再从其他邮箱发送一封带验证码的邮件，确认邮件列表、正文、验证码和原件可读。发件需另行验证 Resend 域名。
 
-响应里的 `ok` 应为 `true`。如为 `false`，按 `config.errors` 配置缺失绑定或密钥。随后确认管理员能登录、生成邮箱、接收邮件，并查看验证码和邮件详情。
+## 4. 运维
 
-## 观测与回滚
-
-在 Cloudflare Workers Logs 中查看日志。定时清理输出 `TTL Cleanup completed` 和统计 JSON；接口限流返回 `429` 和 `Retry-After`。`/api/health` 只输出配置状态，不暴露 secret。
-
-后续部署失败时，可在 Cloudflare 回滚 Worker 代码版本；不要删除数据库、R2 存储桶或密钥。本目录不携带 Git 历史，需要版本管理时从当前源码自行建立新仓库。
-
-## 第一阶段安全修复的部署边界
-
-- 默认密码仍为邮箱地址，查询默认密码、重置密码和邮箱自助改密行为不变。
-- 新增 `r2_delete_queue` 表及4个幂等触发器；`d1-init.sql` 和 Worker 初始化都包含它们。兼容当前结构的既有数据库，不重建表，不执行历史数据迁移。
-- 创建者引用使用触发器约束：新写入/更新的创建者必须存在，删除用户时对保留邮箱的创建者和发件记录的用户引用置空。已有悬空引用不会自动回填；需要单独审查。
-- 删除消息会同时排队 R2 原件引用。保留 Cron 和 `MAIL_EML` 绑定；默认每6小时执行。删除失败的队列项保留重试，查看 `TTL Cleanup completed` 的 `errors` 与 `deletedR2Objects`。
-- 历史版本已经丢失数据库引用的 R2 孤儿对象，以及原件写入成功但消息入库失败产生的对象，不会被该删除队列自动发现。本阶段未扫描或删除历史 R2 对象。
-- 有效 Cookie 会话剩余不超过6小时且成功访问 API 时续期24小时；过期、已删除、停用或禁用邮箱登录的会话不续期。Root Token 不换发 Cookie。退出登录仍清除 Cookie；本阶段未新增服务端令牌撤销表。
-- 更严格的输入契约见 `docs/api.md`。外部脚本不要传字符串布尔值、非法域名、小数数量或超过范围的生成长度；这些值不再被静默转换。
-- 本轮仅修改本地源码，未执行远端初始化、数据清理或 Cloudflare 部署；上线前需在实际 D1/R2/Workers 环境确认触发器、Cron 和 Cookie 响应。
-
-## 第二至第四阶段部署边界
-
-- 前端静态资源缓存版本已更新为 `veil-static-v4`，首次部署后需确认旧 Service Worker 已激活并能加载新增 ES 模块；HTML 导航和 API 不走 Service Worker 缓存。
-- 用户列表现在使用 `page`、`limit`、`offset` 和 `scope=options` 查询参数；前端会在展开用户时请求 `/api/users/:id/mailboxes`。旧脚本若假设 `/api/users` 始终返回完整邮箱详情，需要同步调整。
-- 收件箱轮询会发送 AbortController 信号并支持超时；第三方或自定义 API 适配器必须保留 signal 选项，不能无条件覆盖它。
-- 域名选择器已改用原生 `select#domainSelect`，任何外部页面定制应修改该控件而不是旧的 `domainOptions` 下拉结构。
-- 新增 R2 队列、第一阶段输入校验和本阶段 UI 改动都未在远程环境执行；上线前仍需确认 D1/R2/Cron、Service Worker、移动端和桌面端实际行为。
+- 定时任务默认每 6 小时一次；`CLEANUP_MAX_RUNTIME_MS` 默认 25000，`CLEANUP_MAILBOX_BATCH_SIZE` 默认 50，`CLEANUP_MESSAGE_BATCH_SIZE` 默认 200。在时间和轮次预算内分批处理。邮件删除后原件引用在同一事务进入 r2_delete_queue，R2 删除失败保留队列，下一轮继续。
+- 查看 Workers Logs 中的 `TTL Cleanup completed` 或 `TTL Cleanup incomplete`。限流返回 429 和 Retry-After。生产环境缺少限流绑定时，敏感接口返回 503。
+- 后续发布有问题时回滚至同一数据库结构的 Worker 版本；保留 D1、R2 和密钥。回滚代码不能恢复已永久删除的数据。

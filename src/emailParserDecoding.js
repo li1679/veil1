@@ -80,32 +80,48 @@ const CHARSET_ALIASES = Object.freeze({
   'iso8859-1': 'windows-1252',
 });
 
-function buildCharsetCandidates(preferredCharset) {
-  const preferred = normalizeCharset(preferredCharset);
-  return Array.from(new Set([preferred, 'utf-8', 'gb18030', 'big5', 'windows-1252']));
-}
+const FALLBACK_CHARSETS = ['utf-8', 'gb18030', 'big5', 'windows-1252'];
+const commonDecoders = new Map();
 
 function scoreDecodedText(text) {
-  const value = String(text || '');
-  return (value.match(/\uFFFD/g) || []).length * 100 + (value.match(/\u0000/g) || []).length * 10;
+  if (!text.includes('\uFFFD') && !text.includes('\0')) return 0;
+  let score = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 0xfffd) score += 100;
+    else if (code === 0) score += 10;
+  }
+  return score;
 }
 
 export function decodeBytesWithCharset(rawBytes, charset) {
-  let best = { text: '', score: Number.POSITIVE_INFINITY };
   const preferred = normalizeCharset(charset);
-  for (const candidate of buildCharsetCandidates(preferred)) {
+  let best = tryDecodeBytes(rawBytes, preferred);
+  let score = best ? scoreDecodedText(best) : Infinity;
+  if (!score) return best;
+
+  for (const candidate of FALLBACK_CHARSETS) {
+    if (candidate === preferred) continue;
     const decoded = tryDecodeBytes(rawBytes, candidate);
     if (!decoded) continue;
-    const score = scoreDecodedText(decoded);
-    if (score < best.score) best = { text: decoded, score };
-    if (score === 0 && candidate === preferred) return decoded;
+    const next = scoreDecodedText(decoded);
+    if (!next) return decoded;
+    if (next < score) {
+      best = decoded;
+      score = next;
+    }
   }
-  return best.text || bytesToBinaryString(rawBytes);
+  return best || bytesToBinaryString(rawBytes);
 }
 
 function tryDecodeBytes(rawBytes, charset) {
   try {
-    return new TextDecoder(charset, { fatal: false }).decode(rawBytes);
+    let decoder = commonDecoders.get(charset);
+    if (!decoder) {
+      decoder = new TextDecoder(charset, { fatal: false });
+      if (FALLBACK_CHARSETS.includes(charset)) commonDecoders.set(charset, decoder);
+    }
+    return decoder.decode(rawBytes);
   } catch (_) {
     return '';
   }

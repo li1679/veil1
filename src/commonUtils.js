@@ -8,6 +8,10 @@
   return result;
 }
 
+export function getMailDomains(env) {
+  return String(env.MAIL_DOMAIN || 'temp.example.com').toLowerCase().split(/[,\s]+/).filter(Boolean);
+}
+
 export function extractEmail(emailString) {
   const match = emailString.match(/<(.+?)>/) || emailString.match(/([^\s<>]+@[^\s<>]+)/);
   return match ? match[1] : emailString;
